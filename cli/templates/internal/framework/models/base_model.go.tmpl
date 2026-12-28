@@ -1,0 +1,39 @@
+package models
+
+import (
+	"time"
+
+	"{{ .AppName }}/internal/domain"
+)
+
+type {{ camel .EntityName }}Model struct {
+	ID        uint      `gorm:"primaryKey"`
+	CreatedAt time.Time `gorm:"not null"`
+	UpdatedAt time.Time `gorm:"not null"`
+}
+
+func ({{ camel .EntityName }}Model) TableName() string {
+	return "{{ snakePlural .EntityName }}"
+}
+
+func {{ camel .EntityName }}ModelFromDomain(entity *domain.{{ camel .EntityName }}) *{{ camel .EntityName }}Model {
+	return &{{ camel .EntityName }}Model{
+		ID:        entity.ID,
+		CreatedAt: entity.CreatedAt,
+		UpdatedAt: entity.UpdatedAt,
+	}
+}
+
+func (m *{{ camel .EntityName }}Model) {{ camel .EntityName }}ModelToDomain() *domain.{{ camel .EntityName }} {
+	return &domain.{{ camel .EntityName }}{
+		ID:        m.ID,
+		CreatedAt: m.CreatedAt,
+		UpdatedAt: m.UpdatedAt,
+	}
+}
+
+func (m *{{ camel .EntityName }}Model) {{ camel .EntityName }}ModelUpdateDomain(entity *domain.{{ camel .EntityName }}) {
+	entity.ID = m.ID
+	entity.CreatedAt = m.CreatedAt
+	entity.UpdatedAt = m.UpdatedAt
+}

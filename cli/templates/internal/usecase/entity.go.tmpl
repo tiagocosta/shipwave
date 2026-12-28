@@ -1,0 +1,106 @@
+{{- $E := camel .EntityName -}}
+package usecase
+
+import (
+	"context"
+	"time"
+
+	"{{ .AppName }}/internal/domain"
+)
+
+// The usecases of the {{ .EntityName }}: create, get, list, update and delete.
+// Put the rules of the {{ .EntityName }} in the domain (Validate) or here, and
+// add the usecases of your own to this file.
+
+// Create{{ $E }}Usecase saves a new {{ .EntityName }}.
+type Create{{ $E }}Usecase struct {
+	repo domain.{{ $E }}Repository
+}
+
+func NewCreate{{ $E }}Usecase(repo domain.{{ $E }}Repository) *Create{{ $E }}Usecase {
+	return &Create{{ $E }}Usecase{repo: repo}
+}
+
+// Execute saves entity, made by domain.New{{ $E }}, and returns it with its id.
+func (uc *Create{{ $E }}Usecase) Execute(ctx context.Context, entity *domain.{{ $E }}) (*domain.{{ $E }}, error) {
+	if err := entity.Validate(); err != nil {
+		return nil, err
+	}
+	id, err := uc.repo.Create(ctx, entity)
+	if err != nil {
+		return nil, err
+	}
+	entity.ID = id
+	return entity, nil
+}
+
+// Get{{ $E }}ByIDUsecase reads a {{ .EntityName }}.
+type Get{{ $E }}ByIDUsecase struct {
+	repo domain.{{ $E }}Repository
+}
+
+func NewGet{{ $E }}ByIDUsecase(repo domain.{{ $E }}Repository) *Get{{ $E }}ByIDUsecase {
+	return &Get{{ $E }}ByIDUsecase{repo: repo}
+}
+
+// Execute returns the {{ .EntityName }} with id, or domain.Err{{ $E }}NotFound.
+func (uc *Get{{ $E }}ByIDUsecase) Execute(ctx context.Context, id uint) (*domain.{{ $E }}, error) {
+	return uc.repo.FindById(ctx, id)
+}
+
+// List{{ $E }}Usecase reads a page of the {{ .EntityName }}s.
+type List{{ $E }}Usecase struct {
+	repo domain.{{ $E }}Repository
+}
+
+func NewList{{ $E }}Usecase(repo domain.{{ $E }}Repository) *List{{ $E }}Usecase {
+	return &List{{ $E }}Usecase{repo: repo}
+}
+
+// Execute returns the page params asks for: the first one, of
+// defaultPageSize, when none is asked, and maxPageSize at most.
+func (uc *List{{ $E }}Usecase) Execute(ctx context.Context, params domain.PaginationParams) (*domain.PaginatedResult[domain.{{ $E }}], error) {
+	return uc.repo.FindAll(ctx, normalizePagination(params))
+}
+
+// Update{{ $E }}Usecase changes a {{ .EntityName }}.
+type Update{{ $E }}Usecase struct {
+	repo domain.{{ $E }}Repository
+}
+
+func NewUpdate{{ $E }}Usecase(repo domain.{{ $E }}Repository) *Update{{ $E }}Usecase {
+	return &Update{{ $E }}Usecase{repo: repo}
+}
+
+// Execute reads the {{ .EntityName }} with id, changes it with change (the
+// fields a client may set), validates and saves it.
+func (uc *Update{{ $E }}Usecase) Execute(ctx context.Context, id uint, change func(*domain.{{ $E }})) (*domain.{{ $E }}, error) {
+	entity, err := uc.repo.FindById(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	change(entity)
+	entity.UpdatedAt = time.Now()
+	if err := entity.Validate(); err != nil {
+		return nil, err
+	}
+	if err := uc.repo.Update(ctx, entity); err != nil {
+		return nil, err
+	}
+	return entity, nil
+}
+
+// Delete{{ $E }}Usecase deletes a {{ .EntityName }}.
+type Delete{{ $E }}Usecase struct {
+	repo domain.{{ $E }}Repository
+}
+
+func NewDelete{{ $E }}Usecase(repo domain.{{ $E }}Repository) *Delete{{ $E }}Usecase {
+	return &Delete{{ $E }}Usecase{repo: repo}
+}
+
+// Execute deletes the {{ .EntityName }} with id, or returns
+// domain.Err{{ $E }}NotFound.
+func (uc *Delete{{ $E }}Usecase) Execute(ctx context.Context, id uint) error {
+	return uc.repo.Delete(ctx, id)
+}

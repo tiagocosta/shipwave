@@ -1,0 +1,130 @@
+package routes
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	"{{ .AppName }}/internal/framework/http/handlers"
+	{{- if .Full }}
+	"{{ .AppName }}/internal/framework/http/middlewares"
+	{{- end }}
+)
+
+// APIBasePath prefixes the routes of the API version.
+const APIBasePath = "/api/v1"
+{{ if .Full }}
+// AuthBasePath prefixes the auth routes: the browser sends the refresh token
+// cookie only to them.
+const AuthBasePath = APIBasePath + "/auth"
+
+// AuthHandlers serve the routes of the auth, one handler per area.
+type AuthHandlers struct {
+	Auth         *handlers.AuthHandler
+	Registration *handlers.RegistrationHandler
+	Account      *handlers.AccountHandler
+	Sessions     *handlers.SessionsHandler
+	AdminUsers   *handlers.AdminUsersHandler
+	AdminActions *handlers.AdminActionsHandler
+}
+{{ end }}
+type Handlers struct {
+	// Health answers the probes, /livez and /readyz.
+	Health *handlers.HealthHandler
+	{{ if .Full }}
+	AuthHandlers
+	{{ else }}
+	*handlers.WelcomeHandler
+	{{ end }}
+}
+
+type Middlewares struct {
+	{{ if .Full }}
+	AuthMiddleware *middlewares.AuthMiddleware
+	// RateLimitMiddleware limits the requests of each client IP to the
+	// public routes (RATE_LIMIT_AUTH_PER_IP).
+	RateLimitMiddleware *middlewares.RateLimitMiddleware
+	{{ end }}
+}
+
+// NewRouter creates the app's router, a chi router, with its routes. The HTTP
+// server serves it inside the middlewares of server.Middlewares: panic
+// recovery, client IP, request log and CORS are already done when a request
+// gets here.
+func NewRouter(handlers *Handlers, middlewares *Middlewares) http.Handler {
+	r := newRouter()
+	RegisterRoutes(r, handlers, middlewares)
+	return r
+}
+
+func RegisterRoutes(r chi.Router, handlers *Handlers, middlewares *Middlewares) {
+	// The probes of a load balancer or of Kubernetes, out of the API version
+	// and of the rate limit: the liveness (is the process up?) and the
+	// readiness (does it take traffic?)
+	r.Get("/livez", handlers.Health.Liveness)
+	r.Get("/readyz", handlers.Health.Readiness)
+
+	// API version prefix (ex: /api/v1)
+	r.Route(APIBasePath, func(v1 chi.Router) {
+		// ==========================================
+		// 1. PUBLIC ROUTES (no authentication)
+		// ==========================================
+		{{ if .Full }}
+		// Each client IP has a limit of requests to them: they take a password,
+		// an e-mail or a token anyone may try to guess or flood.
+		v1.Group(func(public chi.Router) {
+			public.Use(middlewares.RateLimitMiddleware.Middleware)
+
+			// Authentication and password recovery
+			public.Post("/auth/login", handlers.Auth.Login)
+			public.Post("/auth/refresh", handlers.Auth.Refresh)
+			public.Post("/auth/forgot-password", handlers.Auth.ForgotPassword)
+			public.Post("/auth/reset-password", handlers.Auth.ResetPassword)
+
+			// Account creation and activation
+			public.Post("/users", handlers.Registration.SignUp)
+			public.Post("/users/activate", handlers.Registration.Activate)
+			public.Post("/users/resend-activation", handlers.Registration.ResendActivation)
+		})
+
+		// ==========================================
+		// 2. PROTECTED ROUTES (require valid Bearer Token)
+		// ==========================================
+		// Being authenticated is not being authorized: every route below acts only
+		// on the authenticated user (its account, its sessions), but the admin
+		// ones, whose usecases let only the admins in (domain.RequireAdmin,
+		// answering 403 ADMIN_ONLY). Another route that reads or changes another
+		// user's data needs its own authorization check, returning
+		// domain.ErrForbidden (403).
+		v1.Group(func(protected chi.Router) {
+			protected.Use(middlewares.AuthMiddleware.Middleware)
+
+			// User logged session and password
+			protected.Post("/auth/logout", handlers.Auth.Logout)
+			protected.Patch("/users/me/password", handlers.Account.ChangePassword)
+
+			// The user's own account
+			protected.Get("/users/me", handlers.Account.Me)
+			protected.Put("/users/me", handlers.Account.Update)
+			protected.Delete("/users/me", handlers.Account.Delete)
+
+			// Sessions
+			protected.Get("/sessions", handlers.Sessions.List)
+			protected.Delete("/sessions/{session_id}", handlers.Sessions.Revoke)
+			protected.Delete("/sessions", handlers.Sessions.RevokeOthers)
+
+			// Admin: the users of the app and the audit trail of the admins, for the
+			// admins only
+			protected.Get("/admin/users", handlers.AdminUsers.ListUsers)
+			protected.Get("/admin/users/{id}", handlers.AdminUsers.GetUser)
+			protected.Put("/admin/users/{id}/roles", handlers.AdminUsers.SetRoles)
+			protected.Post("/admin/users/{id}/block", handlers.AdminUsers.BlockUser)
+			protected.Post("/admin/users/{id}/unblock", handlers.AdminUsers.UnblockUser)
+			protected.Delete("/admin/users/{id}", handlers.AdminUsers.DeleteUser)
+			protected.Get("/admin/actions", handlers.AdminActions.ListActions)
+		})
+		{{ else }}
+		v1.Get("/welcome", handlers.Welcome)
+		{{ end }}
+	})
+}

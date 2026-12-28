@@ -1,0 +1,204 @@
+package gormrepo
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"testing"
+
+{{ if eq .Database "postgres" }}	"github.com/stretchr/testify/suite"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	shipwavedb "github.com/tiagocosta/shipwave/pkg/database"
+{{ else }}	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/suite"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/{{ .Database }}"
+	shipwavedb "github.com/tiagocosta/shipwave/pkg/database"
+{{ end }}	"{{ .AppName }}/internal/framework/database"
+	{{- if .Tracing }}
+	"go.opentelemetry.io/otel/trace/noop"
+	{{- end }}
+	"gorm.io/gorm"
+)
+
+// The repository tests that need a database run on a real one, in a container
+// (testcontainers), with the migrations of migrations/ applied: they check
+// what the SQL does, not only how it reads. Without Docker they are skipped.
+//
+// One container serves the package: the first suite that needs it starts it
+// and TestMain stops it. Each test starts from empty tables (see
+// databaseSuite), so the tests do not depend on each other.
+
+const (
+{{- if eq .Database "postgres" }}
+	testDatabaseImage = "postgres:16-alpine"
+	testDatabasePort  = "5432/tcp"
+{{- else if eq .Database "mariadb" }}
+	testDatabaseImage = "mariadb:10.6"
+	testDatabasePort  = "3306/tcp"
+{{- else }}
+	testDatabaseImage = "mysql:8.4"
+	testDatabasePort  = "3306/tcp"
+{{- end }}
+	testDatabaseName     = "test"
+	testDatabaseUser     = "test"
+	testDatabasePassword = "test"
+)
+
+// migrationsDir is the migrations folder of the project, from this package.
+var migrationsDir = filepath.Join("..", "..", "..", "..", "migrations")
+
+var testDatabase struct {
+	once      sync.Once
+	container testcontainers.Container
+	db        *gorm.DB
+	err       error
+}
+
+func TestMain(m *testing.M) {
+	m.Run()
+	if testDatabase.container != nil {
+		_ = testcontainers.TerminateContainer(testDatabase.container)
+	}
+}
+
+// openTestDatabase starts the container, on the first call, and gives GORM on
+// it, opened as the app opens it.
+func openTestDatabase() (*gorm.DB, error) {
+	testDatabase.once.Do(func() {
+		testDatabase.db, testDatabase.err = startTestDatabase(context.Background())
+	})
+	return testDatabase.db, testDatabase.err
+}
+
+func startTestDatabase(ctx context.Context) (*gorm.DB, error) {
+	container, err := runTestContainer(ctx)
+	testDatabase.container = container
+	if err != nil {
+		return nil, fmt.Errorf("start the database: %w", err)
+	}
+
+	host, err := container.Host(ctx)
+	if err != nil {
+		return nil, err
+	}
+	port, err := container.MappedPort(ctx, testDatabasePort)
+	if err != nil {
+		return nil, err
+	}
+
+	settings := shipwavedb.Settings{
+		Type:     {{ if eq .Database "postgres" }}shipwavedb.Postgres{{ else if eq .Database "mariadb" }}shipwavedb.MariaDB{{ else }}shipwavedb.Mysql{{ end }},
+		Host:     host,
+		Port:     port.Port(),
+		User:     testDatabaseUser,
+		Password: testDatabasePassword,
+		Name:     testDatabaseName,
+{{- if eq .Database "postgres" }}
+		SSLMode:  "disable",
+{{- end }}
+	}
+
+	if err := migrate(settings); err != nil {
+		return nil, err
+	}
+
+	db, err := shipwavedb.OpenDB(settings, database.GormSql)
+	if err != nil {
+		return nil, err
+	}
+
+	return database.NewGormDB(settings.Type, db.Pool{{ if .Tracing }}, noop.NewTracerProvider(){{ end }}), nil
+}
+
+func runTestContainer(ctx context.Context) (testcontainers.Container, error) {
+{{- if eq .Database "postgres" }}
+	return postgres.Run(ctx, testDatabaseImage,
+		postgres.WithDatabase(testDatabaseName),
+		postgres.WithUsername(testDatabaseUser),
+		postgres.WithPassword(testDatabasePassword),
+		postgres.BasicWaitStrategies(),
+	)
+{{- else }}
+	return {{ .Database }}.Run(ctx, testDatabaseImage,
+		{{ .Database }}.WithDatabase(testDatabaseName),
+		{{ .Database }}.WithUsername(testDatabaseUser),
+		{{ .Database }}.WithPassword(testDatabasePassword),
+	)
+{{- end }}
+}
+
+// migrate runs the up migrations of migrations/, in the order of their
+// versions, as "shipwave migrate up" does.
+func migrate(settings shipwavedb.Settings) error {
+	files, err := filepath.Glob(filepath.Join(migrationsDir, "*.up.sql"))
+	if err != nil {
+		return err
+	}
+	sort.Strings(files)
+
+{{- if eq .Database "postgres" }}
+	// with no arguments, a statement goes by the simple protocol, which takes
+	// a file of many statements
+	dsn := settings.DSN()
+	driver := "pgx"
+{{- else }}
+	// a migration file has many statements
+	cfg, err := mysqldriver.ParseDSN(settings.DSN())
+	if err != nil {
+		return err
+	}
+	cfg.MultiStatements = true
+	dsn := cfg.FormatDSN()
+	driver := "mysql"
+{{- end }}
+
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	for _, file := range files {
+		statements, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(string(statements)); err != nil {
+			return fmt.Errorf("migrate %s: %w", filepath.Base(file), err)
+		}
+	}
+
+	return nil
+}
+
+// databaseSuite gives a suite the test database. Embed it in the suite of a
+// repository and name, in tables, the tables its tests write to: each test
+// starts with them empty.
+type databaseSuite struct {
+	suite.Suite
+	ctx context.Context
+	db  *gorm.DB
+	// tables are emptied in order: the tables that reference others first.
+	tables []string
+}
+
+func (suite *databaseSuite) SetupSuite() {
+	testcontainers.SkipIfProviderIsNotHealthy(suite.T())
+
+	db, err := openTestDatabase()
+	suite.Require().NoError(err)
+	suite.db = db
+	suite.ctx = context.Background()
+}
+
+func (suite *databaseSuite) SetupTest() {
+	for _, table := range suite.tables {
+		suite.Require().NoError(suite.db.Exec("DELETE FROM " + table).Error)
+	}
+}

@@ -1,0 +1,41 @@
+package sqlrepo
+
+import (
+	"context"
+
+	"{{ .AppName }}/internal/domain"
+	"{{ .AppName }}/internal/framework/models"
+	"database/sql"
+)
+
+type {{ lowerCamel .EntityName }}Repo struct {
+	db *sql.DB
+}
+
+func New{{ camel .EntityName }}Repository(db *sql.DB) domain.{{ camel .EntityName }}Repository {
+	return &{{ lowerCamel .EntityName }}Repo{db: db}
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) Create(ctx context.Context, entity *domain.{{ camel .EntityName }}) (uint, error) {
+	record := models.{{ camel .EntityName }}ModelFromDomain(entity)
+
+	record.{{ camel .EntityName }}ModelUpdateDomain(entity)
+
+	return record.ID, nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) FindAll(ctx context.Context, params domain.PaginationParams) (*domain.PaginatedResult[domain.{{ camel .EntityName }}], error) {
+	return nil, nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) FindById(ctx context.Context, id uint) (*domain.{{ camel .EntityName }}, error) {
+	return nil, nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) Update(ctx context.Context, entity *domain.{{ camel .EntityName }}) error {
+	return nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) Delete(ctx context.Context, id uint) error {
+	return nil
+}

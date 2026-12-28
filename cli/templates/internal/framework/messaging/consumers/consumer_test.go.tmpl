@@ -1,0 +1,46 @@
+package consumers
+
+import (
+	"context"
+	"testing"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/stretchr/testify/suite"
+	"github.com/tiagocosta/shipwave/pkg/amqpx"
+)
+
+type {{ lowerCamel .EntityName }}TestSuite struct {
+	suite.Suite
+	consumer *{{ .EntityName }}
+}
+
+func Test{{ .EntityName }}TestSuite(t *testing.T) {
+	suite.Run(t, new({{ lowerCamel .EntityName }}TestSuite))
+}
+
+func (suite *{{ lowerCamel .EntityName }}TestSuite) SetupTest() {
+	suite.consumer = New{{ .EntityName }}()
+}
+
+func (suite *{{ lowerCamel .EntityName }}TestSuite) Test_GivenAnEvent_WhenHandle_ThenSucceeds() {
+	err := suite.consumer.Handle(context.Background(), amqp.Delivery{ {{- with .From }}AppId: "{{ . }}", {{ end }}Type: "{{ .Event }}", Body: []byte(`{"id":1}`)})
+
+	suite.NoError(err)
+}
+{{- if .From }}
+
+// {{ .From }} can add fields to the event without breaking the consumer.
+func (suite *{{ lowerCamel .EntityName }}TestSuite) Test_GivenFieldsItDoesNotDeclare_WhenHandle_ThenSucceeds() {
+	err := suite.consumer.Handle(context.Background(), amqp.Delivery{AppId: "{{ .From }}", Type: "{{ .Event }}", Body: []byte(`{"id":1,"added_later":true}`)})
+
+	suite.NoError(err)
+}
+{{- end }}
+
+func (suite *{{ lowerCamel .EntityName }}TestSuite) Test_GivenABodyThatIsNotJSON_WhenHandle_ThenTheFailureIsPermanent() {
+	err := suite.consumer.Handle(context.Background(), amqp.Delivery{ {{- with .From }}AppId: "{{ . }}", {{ end }}Type: "{{ .Event }}", Body: []byte("not json")})
+
+	suite.Require().Error(err)
+	suite.True(amqpx.IsPermanent(err), "a new attempt would not decode it")
+	suite.ErrorContains(err, "decode {{ .Event }}")
+}

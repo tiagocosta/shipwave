@@ -1,0 +1,142 @@
+package routes
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+
+	"{{ .AppName }}/internal/framework/http/handlers"
+	{{- if .Full }}
+	"{{ .AppName }}/internal/framework/http/middlewares"
+	{{- end }}
+)
+
+// APIBasePath prefixes the routes of the API version.
+const APIBasePath = "/api/v1"
+{{ if .Full }}
+// AuthBasePath prefixes the auth routes: the browser sends the refresh token
+// cookie only to them.
+const AuthBasePath = APIBasePath + "/auth"
+
+// AuthHandlers serve the routes of the auth, one handler per area.
+type AuthHandlers struct {
+	Auth         *handlers.AuthHandler
+	Registration *handlers.RegistrationHandler
+	Account      *handlers.AccountHandler
+	Sessions     *handlers.SessionsHandler
+	AdminUsers   *handlers.AdminUsersHandler
+	AdminActions *handlers.AdminActionsHandler
+}
+{{ end }}
+type Handlers struct {
+	// Health answers the probes, /livez and /readyz.
+	Health *handlers.HealthHandler
+	{{ if .Full }}
+	AuthHandlers
+	{{ else }}
+	*handlers.WelcomeHandler
+	{{ end }}
+}
+
+type Middlewares struct {
+	{{ if .Full }}
+	AuthMiddleware *middlewares.AuthMiddleware
+	// RateLimitMiddleware limits the requests of each client IP to the
+	// public routes (RATE_LIMIT_AUTH_PER_IP).
+	RateLimitMiddleware *middlewares.RateLimitMiddleware
+	{{ end }}
+}
+
+// NewRouter creates the app's router, a gin engine, with its routes. The HTTP
+// server serves it inside the middlewares of server.Middlewares: panic
+// recovery, client IP, request log and CORS are already done when a request
+// gets here.
+//
+// The handlers and middlewares are net/http ones: std and stdMiddleware
+// adapt them to gin.
+func NewRouter(handlers *Handlers, middlewares *Middlewares) http.Handler {
+	r := newRouter()
+	RegisterRoutes(r, handlers, middlewares)
+	return r
+}
+
+func RegisterRoutes(r *gin.Engine, handlers *Handlers, middlewares *Middlewares) {
+	// The probes of a load balancer or of Kubernetes, out of the API version
+	// and of the rate limit: the liveness (is the process up?) and the
+	// readiness (does it take traffic?)
+	r.GET("/livez", std(handlers.Health.Liveness))
+	r.GET("/readyz", std(handlers.Health.Readiness))
+
+	// API version prefix (ex: /api/v1)
+	v1 := r.Group(APIBasePath)
+
+	// ==========================================
+	// 1. PUBLIC ROUTES (no authentication)
+	// ==========================================
+	{{ if .Full -}}
+	// Each client IP has a limit of requests to them: they take a password,
+	// an e-mail or a token anyone may try to guess or flood.
+	public := v1.Group("", stdMiddleware(middlewares.RateLimitMiddleware.Middleware))
+	{{- else -}}
+	public := v1.Group("")
+	{{- end }}
+	{
+		{{ if .Full }}
+		// Authentication and password recovery
+		public.POST("/auth/login", std(handlers.Auth.Login))
+		public.POST("/auth/refresh", std(handlers.Auth.Refresh))
+		public.POST("/auth/forgot-password", std(handlers.Auth.ForgotPassword))
+		public.POST("/auth/reset-password", std(handlers.Auth.ResetPassword))
+
+		// Account creation and activation
+		public.POST("/users", std(handlers.Registration.SignUp))
+		public.POST("/users/activate", std(handlers.Registration.Activate))
+		public.POST("/users/resend-activation", std(handlers.Registration.ResendActivation))
+		{{ else }}
+		public.GET("/welcome", std(handlers.Welcome))
+		{{ end }}
+	}
+	{{ if .Full }}
+	// ==========================================
+	// 2. PROTECTED ROUTES (require valid Bearer Token)
+	// ==========================================
+	// Being authenticated is not being authorized: every route below acts only
+	// on the authenticated user (its account, its sessions), but the admin
+	// ones, whose usecases let only the admins in (domain.RequireAdmin,
+	// answering 403 ADMIN_ONLY). Another route that reads or changes another
+	// user's data needs its own authorization check, returning
+	// domain.ErrForbidden (403).
+	protected := v1.Group("", stdMiddleware(middlewares.AuthMiddleware.Middleware))
+	{
+		// User logged session and password
+		protected.POST("/auth/logout", std(handlers.Auth.Logout))
+		protected.PATCH("/users/me/password", std(handlers.Account.ChangePassword))
+
+		// The user's own account
+		protected.GET("/users/me", std(handlers.Account.Me))
+		protected.PUT("/users/me", std(handlers.Account.Update))
+		protected.DELETE("/users/me", std(handlers.Account.Delete))
+
+		// Sessions
+		sessions := protected.Group("/sessions")
+		{
+			sessions.GET("", std(handlers.Sessions.List))
+			sessions.DELETE("/:session_id", std(handlers.Sessions.Revoke))
+			sessions.DELETE("", std(handlers.Sessions.RevokeOthers))
+		}
+
+		// Admin: the users of the app and the audit trail of the admins, for the
+		// admins only
+		admin := protected.Group("/admin/users")
+		{
+			admin.GET("", std(handlers.AdminUsers.ListUsers))
+			admin.GET("/:id", std(handlers.AdminUsers.GetUser))
+			admin.PUT("/:id/roles", std(handlers.AdminUsers.SetRoles))
+			admin.POST("/:id/block", std(handlers.AdminUsers.BlockUser))
+			admin.POST("/:id/unblock", std(handlers.AdminUsers.UnblockUser))
+			admin.DELETE("/:id", std(handlers.AdminUsers.DeleteUser))
+		}
+		protected.GET("/admin/actions", std(handlers.AdminActions.ListActions))
+	}
+	{{ end }}
+}

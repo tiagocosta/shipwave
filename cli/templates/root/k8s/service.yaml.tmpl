@@ -1,0 +1,21 @@
+# The address of the app in the cluster, for the ingress{{ if .GRPC }} and the gRPC clients{{ end }}:
+# the pods ready, on http://{{ .ProjectName }}{{ if .GRPC }} and {{ .ProjectName }}:50051{{ end }}.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .ProjectName }}
+  labels:
+    app.kubernetes.io/name: {{ .ProjectName }}
+spec:
+  selector:
+    app.kubernetes.io/name: {{ .ProjectName }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+{{- if .GRPC }}
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      appProtocol: kubernetes.io/h2c
+{{- end }}

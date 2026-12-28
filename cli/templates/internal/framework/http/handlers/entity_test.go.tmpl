@@ -1,0 +1,209 @@
+{{- $E := camel .EntityName -}}
+{{- $e := lowerCamel .EntityName -}}
+{{- $path := kebabPlural .EntityName -}}
+package handlers
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/suite"
+	"{{ .AppName }}/internal/domain"
+	"{{ .AppName }}/internal/mocks"
+	"{{ .AppName }}/internal/usecase"
+)
+
+type {{ $e }}HandlerTestSuite struct {
+	suite.Suite
+	repo   *mocks.{{ $E }}RepositoryMock
+	router *http.ServeMux
+}
+
+func Test{{ $E }}HandlerTestSuite(t *testing.T) {
+	suite.Run(t, new({{ $e }}HandlerTestSuite))
+}
+
+func (suite *{{ $e }}HandlerTestSuite) SetupTest() {
+	suite.repo = new(mocks.{{ $E }}RepositoryMock)
+	h := New{{ $E }}Handler({{ $E }}Usecases{
+		Create: usecase.NewCreate{{ $E }}Usecase(suite.repo),
+		Get:    usecase.NewGet{{ $E }}ByIDUsecase(suite.repo),
+		List:   usecase.NewList{{ $E }}Usecase(suite.repo),
+		Update: usecase.NewUpdate{{ $E }}Usecase(suite.repo),
+		Delete: usecase.NewDelete{{ $E }}Usecase(suite.repo),
+	})
+	suite.router = http.NewServeMux()
+	suite.router.HandleFunc("POST /{{ $path }}", h.Create)
+	suite.router.HandleFunc("GET /{{ $path }}/{id}", h.Get)
+	suite.router.HandleFunc("GET /{{ $path }}", h.List)
+	suite.router.HandleFunc("PUT /{{ $path }}/{id}", h.Update)
+	suite.router.HandleFunc("DELETE /{{ $path }}/{id}", h.Delete)
+}
+
+func (suite *{{ $e }}HandlerTestSuite) TearDownTest() {
+	suite.repo.AssertExpectations(suite.T())
+}
+
+func (suite *{{ $e }}HandlerTestSuite) serve(method, target, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	suite.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// data decodes the data of a success response into a map.
+func (suite *{{ $e }}HandlerTestSuite) data(rec *httptest.ResponseRecorder) map[string]any {
+	var body struct {
+		Data map[string]any `json:"data"`
+	}
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &body), rec.Body.String())
+	return body.Data
+}
+
+func (suite *{{ $e }}HandlerTestSuite) assertError(rec *httptest.ResponseRecorder, status int, code string) {
+	suite.Equal(status, rec.Code, rec.Body.String())
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &body), rec.Body.String())
+	suite.Equal(code, body.Error.Code)
+}
+
+func (suite *{{ $e }}HandlerTestSuite) stored() *domain.{{ $E }} {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	return &domain.{{ $E }}{ID: 7, CreatedAt: at, UpdatedAt: at}
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenABody_WhenCreate_Then201WithTheNew{{ $E }}() {
+	suite.repo.On("Create", mock.Anything, mock.MatchedBy(func(e *domain.{{ $E }}) bool {
+		return e.ID == 0 && !e.CreatedAt.IsZero() && !e.UpdatedAt.IsZero()
+	})).Return(7, nil).Once()
+
+	rec := suite.serve(http.MethodPost, "/{{ $path }}", `{}`)
+
+	suite.Equal(http.StatusCreated, rec.Code, rec.Body.String())
+	data := suite.data(rec)
+	suite.Equal(float64(7), data["id"])
+	suite.NotEmpty(data["created_at"])
+	suite.NotEmpty(data["updated_at"])
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenAnInvalidBody_WhenCreateOrUpdate_Then400AndNothingIsSaved() {
+	for _, target := range []struct{ method, path string }{
+		{http.MethodPost, "/{{ $path }}"},
+		{http.MethodPut, "/{{ $path }}/7"},
+	} {
+		for _, body := range []string{"", "{", "[]"} {
+			suite.assertError(suite.serve(target.method, target.path, body), http.StatusBadRequest, "VALIDATION_ERROR")
+		}
+	}
+	suite.repo.AssertNotCalled(suite.T(), "Create", mock.Anything, mock.Anything)
+	suite.repo.AssertNotCalled(suite.T(), "FindById", mock.Anything, mock.Anything)
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenTheRepositoryFails_WhenCreate_Then500() {
+	suite.repo.On("Create", mock.Anything, mock.Anything).Return(0, errors.New("database is down")).Once()
+
+	suite.assertError(suite.serve(http.MethodPost, "/{{ $path }}", `{}`), http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenA{{ $E }}_WhenGet_ThenItIsAnswered() {
+	suite.repo.On("FindById", mock.Anything, uint(7)).Return(suite.stored(), nil).Once()
+
+	rec := suite.serve(http.MethodGet, "/{{ $path }}/7", "")
+
+	suite.Equal(http.StatusOK, rec.Code, rec.Body.String())
+	data := suite.data(rec)
+	suite.Equal(float64(7), data["id"])
+	suite.Equal("2026-01-02T03:04:05Z", data["created_at"])
+	suite.Equal("2026-01-02T03:04:05Z", data["updated_at"])
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenNo{{ $E }}_WhenGetUpdateOrDelete_Then404() {
+	suite.repo.On("FindById", mock.Anything, uint(7)).Return(nil, domain.Err{{ $E }}NotFound).Twice()
+	suite.repo.On("Delete", mock.Anything, uint(7)).Return(domain.Err{{ $E }}NotFound).Once()
+
+	suite.assertError(suite.serve(http.MethodGet, "/{{ $path }}/7", ""), http.StatusNotFound, "NOT_FOUND")
+	suite.assertError(suite.serve(http.MethodPut, "/{{ $path }}/7", `{}`), http.StatusNotFound, "NOT_FOUND")
+	suite.assertError(suite.serve(http.MethodDelete, "/{{ $path }}/7", ""), http.StatusNotFound, "NOT_FOUND")
+	suite.repo.AssertNotCalled(suite.T(), "Update", mock.Anything, mock.Anything)
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenAnInvalidID_WhenGetUpdateOrDelete_Then400() {
+	for _, id := range []string{"abc", "0", "-1"} {
+		suite.assertError(suite.serve(http.MethodGet, "/{{ $path }}/"+id, ""), http.StatusBadRequest, "INVALID_INPUT")
+		suite.assertError(suite.serve(http.MethodPut, "/{{ $path }}/"+id, `{}`), http.StatusBadRequest, "INVALID_INPUT")
+		suite.assertError(suite.serve(http.MethodDelete, "/{{ $path }}/"+id, ""), http.StatusBadRequest, "INVALID_INPUT")
+	}
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenAPage_WhenList_ThenThePageIsAnswered() {
+	page := &domain.PaginatedResult[domain.{{ $E }}]{
+		Items:      []domain.{{ $E }}{*suite.stored()},
+		TotalItems: 7,
+		Page:       3,
+		PageSize:   2,
+		TotalPages: 4,
+	}
+	suite.repo.On("FindAll", mock.Anything, domain.PaginationParams{Page: 3, PageSize: 2}).Return(page, nil).Once()
+
+	rec := suite.serve(http.MethodGet, "/{{ $path }}?page=3&page_size=2", "")
+
+	suite.Equal(http.StatusOK, rec.Code, rec.Body.String())
+	data := suite.data(rec)
+	suite.Equal(float64(7), data["total_items"])
+	suite.Equal(float64(3), data["page"])
+	suite.Equal(float64(2), data["page_size"])
+	suite.Equal(float64(4), data["total_pages"])
+	items := data["items"].([]any)
+	suite.Require().Len(items, 1)
+	suite.Equal(float64(7), items[0].(map[string]any)["id"])
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenNo{{ $E }}s_WhenList_ThenTheItemsAreEmptyNotNull() {
+	suite.repo.On("FindAll", mock.Anything, domain.PaginationParams{Page: 1, PageSize: 10}).
+		Return(&domain.PaginatedResult[domain.{{ $E }}]{Page: 1, PageSize: 10}, nil).Once()
+
+	rec := suite.serve(http.MethodGet, "/{{ $path }}", "")
+
+	suite.Equal(http.StatusOK, rec.Code, rec.Body.String())
+	suite.Contains(rec.Body.String(), `"items":[]`)
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenAnInvalidPage_WhenList_Then400() {
+	for _, query := range []string{"page=0", "page=abc", "page_size=-1", "page_size=x"} {
+		suite.assertError(suite.serve(http.MethodGet, "/{{ $path }}?"+query, ""), http.StatusBadRequest, "INVALID_INPUT")
+	}
+	suite.repo.AssertNotCalled(suite.T(), "FindAll", mock.Anything, mock.Anything)
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenA{{ $E }}_WhenUpdate_ThenTheChanged{{ $E }}IsAnswered() {
+	entity := suite.stored()
+	suite.repo.On("FindById", mock.Anything, uint(7)).Return(entity, nil).Once()
+	suite.repo.On("Update", mock.Anything, entity).Return(nil).Once()
+
+	rec := suite.serve(http.MethodPut, "/{{ $path }}/7", `{}`)
+
+	suite.Equal(http.StatusOK, rec.Code, rec.Body.String())
+	data := suite.data(rec)
+	suite.Equal(float64(7), data["id"])
+	suite.Equal("2026-01-02T03:04:05Z", data["created_at"])
+	suite.NotEqual("2026-01-02T03:04:05Z", data["updated_at"], "the update time is now")
+}
+
+func (suite *{{ $e }}HandlerTestSuite) Test_GivenA{{ $E }}_WhenDelete_Then204() {
+	suite.repo.On("Delete", mock.Anything, uint(7)).Return(nil).Once()
+
+	rec := suite.serve(http.MethodDelete, "/{{ $path }}/7", "")
+
+	suite.Equal(http.StatusNoContent, rec.Code, rec.Body.String())
+	suite.Empty(rec.Body.String())
+}

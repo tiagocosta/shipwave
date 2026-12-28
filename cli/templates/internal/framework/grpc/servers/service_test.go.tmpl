@@ -1,0 +1,72 @@
+package servers
+
+import (
+	"context"
+	"net"
+	"testing"
+
+	"{{ .AppName }}/internal/framework/grpc/{{ .GRPCPackage }}v1"
+	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+type {{ lowerCamel .EntityName }}ServerTestSuite struct {
+	suite.Suite
+	server *{{ .EntityName }}Server
+}
+
+func Test{{ .EntityName }}ServerTestSuite(t *testing.T) {
+	suite.Run(t, new({{ lowerCamel .EntityName }}ServerTestSuite))
+}
+
+func (suite *{{ lowerCamel .EntityName }}ServerTestSuite) SetupTest() {
+	suite.server = New{{ .EntityName }}Server()
+}
+
+func (suite *{{ lowerCamel .EntityName }}ServerTestSuite) Test_GivenAnID_WhenGet{{ .EntityName }}_ThenAnswersIt() {
+	res, err := suite.server.Get{{ .EntityName }}(context.Background(), &{{ .GRPCPackage }}v1.Get{{ .EntityName }}Request{Id: "42"})
+
+	suite.Require().NoError(err)
+	suite.Equal("42", res.GetId())
+}
+
+func (suite *{{ lowerCamel .EntityName }}ServerTestSuite) Test_GivenNoID_WhenGet{{ .EntityName }}_ThenInvalidArgument() {
+	_, err := suite.server.Get{{ .EntityName }}(context.Background(), &{{ .GRPCPackage }}v1.Get{{ .EntityName }}Request{})
+
+	suite.Equal(codes.InvalidArgument, status.Code(err))
+	suite.Equal("id is required", status.Convert(err).Message())
+}
+
+// The service, registered on a gRPC server, answers the generated client
+// with the same fields and codes.
+func (suite *{{ lowerCamel .EntityName }}ServerTestSuite) Test_GivenTheRegisteredService_WhenCalledByTheClient_ThenAnswers() {
+	client := suite.dial()
+
+	res, err := client.Get{{ .EntityName }}(context.Background(), &{{ .GRPCPackage }}v1.Get{{ .EntityName }}Request{Id: "42"})
+	suite.Require().NoError(err)
+	suite.Equal("42", res.GetId())
+
+	_, err = client.Get{{ .EntityName }}(context.Background(), &{{ .GRPCPackage }}v1.Get{{ .EntityName }}Request{})
+	suite.Equal(codes.InvalidArgument, status.Code(err))
+}
+
+// dial serves suite.server in memory and returns a client of it.
+func (suite *{{ lowerCamel .EntityName }}ServerTestSuite) dial() {{ .GRPCPackage }}v1.{{ .EntityName }}ServiceClient {
+	lis := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	{{ .GRPCPackage }}v1.Register{{ .EntityName }}ServiceServer(server, suite.server)
+	go func() { _ = server.Serve(lis) }()
+	suite.T().Cleanup(server.Stop)
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	suite.Require().NoError(err)
+	suite.T().Cleanup(func() { _ = conn.Close() })
+	return {{ .GRPCPackage }}v1.New{{ .EntityName }}ServiceClient(conn)
+}

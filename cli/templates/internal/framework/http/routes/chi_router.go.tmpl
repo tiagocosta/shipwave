@@ -1,0 +1,129 @@
+package routes
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	"{{ .AppName }}/internal/framework/http/handlers"
+	{{- if .Metrics }}
+	"github.com/tiagocosta/shipwave/pkg/metricx"
+	{{- end }}
+	{{- if .Tracing }}
+	"github.com/tiagocosta/shipwave/pkg/tracex"
+	{{- end }}
+)
+
+// newRouter returns the chi router of the app. Its paths have parameters such
+// as "/sessions/{session_id}", which the handlers read with
+// r.PathValue("session_id"). A GET route also answers HEAD, and a request no
+// route matches is answered with the API's JSON error: 404, or 405 with the
+// Allow header when the path has routes for other methods.
+//
+// The answers to unmatched requests are set before any route, so the
+// subrouters of r.Route and r.Mount inherit them.
+{{- if or .Tracing .Metrics }}
+//
+// The route of each request goes to its {{ if .Tracing }}span{{ if .Metrics }} and the measures{{ end }}{{ else }}measures{{ end }} (recordRoute).
+{{- end }}
+func newRouter() *chi.Mux {
+	r := chi.NewRouter()
+	{{- if or .Tracing .Metrics }}
+	r.Use(recordRoute)
+	{{- end }}
+	r.Use(middleware.GetHead)
+
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		{{- if or .Tracing .Metrics }}
+		unrouted(req)
+		{{- end }}
+		handlers.RespondError(w, req, handlers.ErrRouteNotFound)
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, req *http.Request) {
+		{{- if or .Tracing .Metrics }}
+		unrouted(req)
+		{{- end }}
+		// chi sends the Allow header only with its own 405 answer
+		w.Header().Set("Allow", strings.Join(allowedMethods(r, req), ", "))
+		handlers.RespondError(w, req, handlers.ErrMethodNotAllowed)
+	})
+
+	return r
+}
+
+{{- if or .Tracing .Metrics }}
+
+// recordRoute gives the route that matched the request, such as
+// "/users/{id}", with the prefixes of r.Route and r.Mount, to its
+// {{ if .Tracing }}span{{ if .Metrics }} and the measures{{ end }}{{ else }}measures{{ end }} (setRoute), even when its handler panics. chi knows the route only once it matched, after
+// the middlewares of the router ran: it is read on the way back.
+func recordRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() {
+			if route := chi.RouteContext(req.Context()).RoutePattern(); route != "" {
+				setRoute(req, route)
+			}
+		}()
+		next.ServeHTTP(w, req)
+	})
+}
+
+// unrouted forgets the route pattern of a request no route matched, which
+// chi leaves at the subrouter it reached, such as "/api/*", so it has no
+// route, as with the other routers.
+func unrouted(req *http.Request) {
+	if rctx := chi.RouteContext(req.Context()); rctx != nil {
+		rctx.RoutePatterns = nil
+	}
+}
+{{- end }}
+
+// methods are the methods a chi route can have, in the order of the Allow header.
+var methods = []string{
+	http.MethodGet,
+	http.MethodHead,
+	http.MethodPost,
+	http.MethodPut,
+	http.MethodPatch,
+	http.MethodDelete,
+	http.MethodConnect,
+	http.MethodOptions,
+	http.MethodTrace,
+}
+
+// allowedMethods returns the methods that have a route for the request's
+// path. HEAD is allowed wherever GET is.
+func allowedMethods(routes chi.Routes, req *http.Request) []string {
+	path := req.URL.RawPath
+	if path == "" {
+		path = req.URL.Path
+	}
+
+	match := func(method string) bool {
+		return routes.Match(chi.NewRouteContext(), method, path)
+	}
+
+	var allowed []string
+	for _, method := range methods {
+		if match(method) || (method == http.MethodHead && match(http.MethodGet)) {
+			allowed = append(allowed, method)
+		}
+	}
+	return allowed
+}
+
+{{- if or .Tracing .Metrics }}
+
+// setRoute gives the route that matched req, such as "/users/{id}", to
+// {{ if .Tracing }}its span, named after it{{ if .Metrics }}, and to {{ end }}{{ end }}{{ if .Metrics }}its measures, labeled with it{{ end }}.
+func setRoute(req *http.Request, route string) {
+	{{- if .Tracing }}
+	tracex.SetRoute(req, route)
+	{{- end }}
+	{{- if .Metrics }}
+	metricx.SetRoute(req, route)
+	{{- end }}
+}
+{{- end }}

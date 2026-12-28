@@ -1,0 +1,53 @@
+package engine
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/tiagocosta/shipwave/pkg/metricx"
+)
+
+// metricsShutdownTimeout bounds the last export of the metrics on shutdown,
+// so an endpoint that is down does not hold the app.
+const metricsShutdownTimeout = 5 * time.Second
+
+// initMetrics creates the provider of the metrics (Metrics): with
+// OTEL_EXPORTER_OTLP_METRICS_ENDPOINT set, it exports them there every
+// OTEL_METRIC_EXPORT_INTERVAL, with those of the Go runtime; empty, it is a
+// no-op. openConnections and wire call it first, so every part they build
+// gets the provider; it runs once.
+func (app *App) initMetrics() error {
+	if app.Metrics != nil {
+		return nil
+	}
+	settings := app.Config.Metrics
+	settings.ServiceVersion = app.Config.Version
+	metrics, err := metricx.New(context.Background(), settings)
+	if err != nil {
+		return err
+	}
+	app.Metrics = metrics
+
+	if metrics.Enabled() {
+		app.Logger.Info("metrics on", slog.String("endpoint", app.Config.Metrics.Endpoint),
+			slog.String("service", app.Config.Metrics.ServiceName))
+	}
+	return nil
+}
+
+// closeMetrics exports the metrics a last time, up to
+// metricsShutdownTimeout, and stops the provider.
+func (app *App) closeMetrics() {
+	if app.Metrics == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), metricsShutdownTimeout)
+	defer cancel()
+	if err := app.Metrics.Shutdown(ctx); err != nil {
+		app.Logger.Error("stopping the metrics failed: the last ones may be lost", slog.Any("error", err))
+	} else if app.Metrics.Enabled() {
+		app.Logger.Info("metrics stopped cleanly")
+	}
+	app.Metrics = nil
+}

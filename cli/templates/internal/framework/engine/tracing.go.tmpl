@@ -1,0 +1,55 @@
+package engine
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/tiagocosta/shipwave/pkg/tracex"
+)
+
+// tracingShutdownTimeout bounds sending the last spans on shutdown, so a
+// collector that is down does not hold the app.
+const tracingShutdownTimeout = 5 * time.Second
+
+// initTracing creates the provider of the spans (Tracing): with
+// OTEL_EXPORTER_OTLP_ENDPOINT set, it exports them in batches to that OTLP
+// collector; empty, it is a no-op. Either way, the app's logger adds to each
+// record the trace_id and span_id of its context, so a log collector links it
+// to its trace. openConnections and wire call it first, so every part they
+// build gets the provider and that logger; it runs once.
+func (app *App) initTracing() error {
+	if app.Tracing != nil {
+		return nil
+	}
+	settings := app.Config.Tracing
+	settings.ServiceVersion = app.Config.Version
+	tracing, err := tracex.New(context.Background(), settings)
+	if err != nil {
+		return err
+	}
+	app.Tracing = tracing
+	app.Logger = slog.New(tracex.LogHandler(app.Logger.Handler()))
+
+	if tracing.Enabled() {
+		app.Logger.Info("tracing on", slog.String("endpoint", app.Config.Tracing.Endpoint),
+			slog.String("service", app.Config.Tracing.ServiceName))
+	}
+	return nil
+}
+
+// closeTracing sends the spans still in memory, up to
+// tracingShutdownTimeout, and stops the provider.
+func (app *App) closeTracing() {
+	if app.Tracing == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), tracingShutdownTimeout)
+	defer cancel()
+	if err := app.Tracing.Shutdown(ctx); err != nil {
+		app.Logger.Error("stopping the tracing failed: the last spans may be lost", slog.Any("error", err))
+	} else if app.Tracing.Enabled() {
+		app.Logger.Info("tracing stopped cleanly")
+	}
+	app.Tracing = nil
+}

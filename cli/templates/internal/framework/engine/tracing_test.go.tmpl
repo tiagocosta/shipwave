@@ -1,0 +1,378 @@
+{{- $wired := or .Full .Messaging -}}
+package engine
+
+import (
+	"context"
+	{{- if $wired }}
+	"database/sql"
+	{{- end }}
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	{{- if .Full }}
+	"strings"
+	{{- end }}
+	"sync"
+	"testing"
+	{{- if .GRPC }}
+	"time"
+	{{- end }}
+
+	"{{ .AppName }}/internal/framework/config"
+	{{- if $wired }}
+	_ "github.com/jackc/pgx/v5/stdlib"
+	{{- end }}
+	"github.com/stretchr/testify/suite"
+	{{- if $wired }}
+	"github.com/tiagocosta/shipwave/pkg/database"
+	{{- end }}
+	{{- if and .Full .GRPC }}
+	"github.com/tiagocosta/shipwave/pkg/grpcauth"
+	{{- end }}
+	{{- if .GRPC }}
+	"github.com/tiagocosta/shipwave/pkg/grpcx"
+	{{- end }}
+	"github.com/tiagocosta/shipwave/pkg/logtest"
+	"github.com/tiagocosta/shipwave/pkg/tracex"
+	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	oteltrace "go.opentelemetry.io/otel/trace"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/grpc"
+	{{- if .GRPC }}
+	"google.golang.org/protobuf/types/known/emptypb"
+	{{- end }}
+)
+
+// fakeCollector is an OTLP collector over gRPC that keeps the spans it
+// receives.
+type fakeCollector struct {
+	collectorpb.UnimplementedTraceServiceServer
+	mu       sync.Mutex
+	received []*tracepb.ResourceSpans
+}
+
+func (c *fakeCollector) Export(_ context.Context, req *collectorpb.ExportTraceServiceRequest) (*collectorpb.ExportTraceServiceResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.received = append(c.received, req.GetResourceSpans()...)
+	return &collectorpb.ExportTraceServiceResponse{}, nil
+}
+
+// spans returns the spans received.
+func (c *fakeCollector) spans() []*tracepb.Span {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var spans []*tracepb.Span
+	for _, rs := range c.received {
+		for _, ss := range rs.GetScopeSpans() {
+			spans = append(spans, ss.GetSpans()...)
+		}
+	}
+	return spans
+}
+
+// span returns the span received called name, of kind.
+func (c *fakeCollector) span(name string, kind tracepb.Span_SpanKind) *tracepb.Span {
+	for _, span := range c.spans() {
+		if span.GetName() == name && span.GetKind() == kind {
+			return span
+		}
+	}
+	return nil
+}
+
+// names returns the names of the spans received, by service.
+func (c *fakeCollector) names() map[string][]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	names := map[string][]string{}
+	for _, rs := range c.received {
+		var service string
+		for _, attr := range rs.GetResource().GetAttributes() {
+			if attr.GetKey() == "service.name" {
+				service = attr.GetValue().GetStringValue()
+			}
+		}
+		for _, ss := range rs.GetScopeSpans() {
+			for _, span := range ss.GetSpans() {
+				names[service] = append(names[service], span.GetName())
+			}
+		}
+	}
+	return names
+}
+
+// versions returns the service.version of each batch received.
+func (c *fakeCollector) versions() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var versions []string
+	for _, rs := range c.received {
+		for _, attr := range rs.GetResource().GetAttributes() {
+			if attr.GetKey() == "service.version" {
+				versions = append(versions, attr.GetValue().GetStringValue())
+			}
+		}
+	}
+	return versions
+}
+
+type tracingTestSuite struct {
+	suite.Suite
+	log  *slog.Logger
+	logs *logtest.Recorder
+}
+
+func TestTracingTestSuite(t *testing.T) {
+	suite.Run(t, new(tracingTestSuite))
+}
+
+func (suite *tracingTestSuite) SetupTest() {
+	suite.log, suite.logs = logtest.New()
+}
+
+// collect starts a fake collector on a free port, until the test ends, and
+// returns its endpoint.
+func (suite *tracingTestSuite) collect() (*fakeCollector, string) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	suite.Require().NoError(err)
+	collector := &fakeCollector{}
+	server := grpc.NewServer()
+	collectorpb.RegisterTraceServiceServer(server, collector)
+	go func() { _ = server.Serve(lis) }()
+	suite.T().Cleanup(server.Stop)
+	return collector, "http://" + lis.Addr().String()
+}
+
+// app builds the app with tracing, its logs going to the suite's recorder,
+// as New does (openConnections, then wire); configure changes the rest of its
+// config.
+func (suite *tracingTestSuite) app(tracing tracex.Settings, configure ...func(*config.Config)) *App {
+	cfg := testConfig()
+	cfg.Tracing = tracing
+	for _, change := range configure {
+		change(cfg)
+	}
+	app := &App{Config: cfg, Logger: suite.log}
+	suite.Require().NoError(app.openConnections())
+	{{- if $wired }}
+	// a pool that never connects: sql.Open only connects on the first query
+	pool, err := sql.Open("pgx", "postgres://app@127.0.0.1:1/app?connect_timeout=1")
+	suite.Require().NoError(err)
+	app.DB = &database.Database{DBType: database.Postgres, Pool: pool}
+	{{- end }}
+	suite.Require().NoError(app.wire())
+	suite.T().Cleanup(app.Close)
+	return app
+}
+
+{{- if .Full }}
+
+// route is a route of the app, and the name of its span: without a token,
+// the auth answers 401 without the database.
+const route, routeSpan = "/api/v1/users/me", "GET /api/v1/users/me"
+{{- else }}
+
+// route is a route of the app, and the name of its span.
+const route, routeSpan = "/api/v1/welcome", "GET /api/v1/welcome"
+{{- end }}
+
+func (suite *tracingTestSuite) Test_GivenACollector_WhenARequestIsServedAndTheAppCloses_ThenItsSpanIsSent() {
+	collector, endpoint := suite.collect()
+	app := suite.app(tracex.Settings{Endpoint: endpoint, ServiceName: "shop"}, func(cfg *config.Config) { cfg.Version = "v1.2.3" })
+	suite.True(app.Tracing.Enabled())
+
+	app.HTTP.Server.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, route, nil))
+	app.Close()
+
+	suite.Equal(map[string][]string{"shop": {routeSpan} }, collector.names(), "named after the route, sent on Close")
+	suite.Equal([]string{"v1.2.3"}, collector.versions(), "the version of the build")
+	on, ok := suite.logs.Find("tracing on")
+	suite.Require().True(ok)
+	suite.Equal(slog.LevelInfo, on.Level, "LOG_LEVEL=info shows where the spans go")
+	suite.Equal(endpoint, on.Attrs["endpoint"])
+	suite.Equal("shop", on.Attrs["service"])
+	suite.Equal(1, suite.logs.Count("tracing on"))
+	suite.Equal(1, suite.logs.Count("tracing stopped cleanly"))
+	suite.Nil(app.Tracing)
+}
+
+// The records of a request carry the ids of its span, so a log collector
+// links them to the trace.
+func (suite *tracingTestSuite) Test_GivenTracing_WhenARequestIsServed_ThenItsLogsHaveTheTraceID() {
+	_, endpoint := suite.collect()
+	app := suite.app(tracex.Settings{Endpoint: endpoint, ServiceName: "shop"})
+	req := httptest.NewRequest(http.MethodGet, route, nil)
+	req.Header.Set("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+
+	app.HTTP.Server.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	record, ok := suite.logs.Find("http request")
+	suite.Require().True(ok)
+	suite.Equal("0af7651916cd43dd8448eb211c80319c", record.Attrs["trace_id"], "the trace of the caller")
+	suite.Regexp(`^[0-9a-f]{16}$`, record.Attrs["span_id"])
+}
+
+// The probes call the liveness and the readiness every few seconds: they
+// are served and logged, but not traced.
+func (suite *tracingTestSuite) Test_GivenTheProbes_WhenServed_ThenTheyAreNotTraced() {
+	collector, endpoint := suite.collect()
+	app := suite.app(tracex.Settings{Endpoint: endpoint, ServiceName: "shop"})
+	live := httptest.NewRecorder()
+
+	app.HTTP.Server.Handler.ServeHTTP(live, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	app.HTTP.Server.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	app.HTTP.Server.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, route, nil))
+	app.Close()
+
+	suite.Equal(http.StatusOK, live.Code)
+	suite.Equal(map[string][]string{"shop": {routeSpan} }, collector.names(), "the other request only")
+	suite.Equal(3, suite.logs.Count("http request"))
+}
+
+func (suite *tracingTestSuite) Test_GivenNoEndpoint_WhenTheAppRuns_ThenTracingIsOffButTheCallersTraceStillReachesTheLogs() {
+	app := suite.app(tracex.Settings{})
+	suite.False(app.Tracing.Enabled())
+	req := httptest.NewRequest(http.MethodGet, route, nil)
+	req.Header.Set("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+
+	app.HTTP.Server.Handler.ServeHTTP(httptest.NewRecorder(), req)
+	app.Close()
+
+	record, ok := suite.logs.Find("http request")
+	suite.Require().True(ok)
+	suite.Equal("0af7651916cd43dd8448eb211c80319c", record.Attrs["trace_id"], "the trace goes on through an app without tracing")
+	suite.Zero(suite.logs.Count("tracing on"))
+	suite.Zero(suite.logs.Count("tracing stopped cleanly"))
+}
+
+// The commands of a request to Redis are spans of its trace: nothing
+// listens on the Redis of the test, so the command fails, and its span tells.
+func (suite *tracingTestSuite) Test_GivenRedis_WhenACommandRunsInARequest_ThenItIsASpanOfItsTrace() {
+	collector, endpoint := suite.collect()
+	app := suite.app(tracex.Settings{Endpoint: endpoint, ServiceName: "shop"}, func(cfg *config.Config) {
+		cfg.Cache = config.Cache{Type: config.CacheRedis}
+		cfg.Redis = config.Redis{Host: "127.0.0.1:1", Prefix: "test"}
+	})
+	ctx, request := app.Tracing.Tracer("test").Start(context.Background(), "request")
+
+	suite.Require().Error(app.Redis.Ping(ctx).Err())
+	request.End()
+	_ = app.Redis.Ping(context.Background()).Err()
+	app.Close()
+
+	ping := collector.span("ping", tracepb.Span_SPAN_KIND_CLIENT)
+	suite.Require().NotNil(ping, "%v", collector.names())
+	suite.Equal(request.SpanContext().SpanID().String(), spanID(ping.GetParentSpanId()))
+	suite.Equal(map[string][]string{"shop": {"ping", "request"} }, collector.names(), "a command outside a request is not traced")
+	suite.Equal(1, suite.logs.Count("tracing on"), "one provider, for the connections and the rest")
+}
+
+// spanID is the hex form of the id of a span received.
+func spanID(id []byte) string {
+	var sid [8]byte
+	copy(sid[:], id)
+	return oteltrace.SpanID(sid).String()
+}
+{{- if .Full }}
+
+// The queries of a request are spans of its trace, with the SQL but not its
+// values: nothing listens on the database of the test, so the login fails.
+func (suite *tracingTestSuite) Test_GivenTheDatabase_WhenARequestQueriesIt_ThenTheQueryIsASpanWithoutTheValues() {
+	collector, endpoint := suite.collect()
+	app := suite.app(tracex.Settings{Endpoint: endpoint, ServiceName: "shop"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		strings.NewReader(`{"email":"ana@example.com","password":"a-long-password"}`))
+	req.Header.Set("Content-Type", "application/json")
+
+	app.HTTP.Server.Handler.ServeHTTP(httptest.NewRecorder(), req)
+	app.Close()
+
+	login := collector.span("POST /api/v1/auth/login", tracepb.Span_SPAN_KIND_SERVER)
+	query := collector.span("SELECT users", tracepb.Span_SPAN_KIND_CLIENT)
+	suite.Require().NotNil(login, "%v", collector.names())
+	suite.Require().NotNil(query, "%v", collector.names())
+	suite.Equal(login.GetSpanId(), query.GetParentSpanId(), "the query is a child of the request")
+	suite.Equal(tracepb.Status_STATUS_CODE_ERROR, query.GetStatus().GetCode())
+	for _, span := range collector.spans() {
+		for _, attr := range span.GetAttributes() {
+			suite.NotContains(attr.GetValue().GetStringValue(), "ana@example.com", "%s of %s", attr.GetKey(), span.GetName())
+		}
+	}
+}
+{{- end }}
+{{- if .GRPC }}
+
+// tracedServiceDesc is a gRPC service written by hand, as protoc would
+// generate it: Check answers an empty message.
+var tracedServiceDesc = grpc.ServiceDesc{
+	ServiceName: "test.Traced",
+	HandlerType: (*any)(nil),
+	Methods: []grpc.MethodDesc{ {
+		MethodName: "Check",
+		Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+			in := new(emptypb.Empty)
+			if err := dec(in); err != nil {
+				return nil, err
+			}
+			info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/test.Traced/Check"}
+			return interceptor(ctx, in, info, func(context.Context, any) (any, error) { return new(emptypb.Empty), nil })
+		},
+	}},
+}
+
+// A call of the app's gRPC client, inside a request, is a span of its trace,
+// and the service called (here the app's own gRPC server) continues it.
+func (suite *tracingTestSuite) Test_GivenAGrpcCallInARequest_WhenServed_ThenTheClientAndTheServerSpansAreOfItsTrace() {
+	collector, endpoint := suite.collect()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	suite.Require().NoError(err)
+	app := suite.app(tracex.Settings{Endpoint: endpoint, ServiceName: "shop"}, func(cfg *config.Config) {
+		cfg.GRPC.Port = "0" // the server is served on lis below
+		cfg.GRPCClients = []config.GRPCClient{ {
+			Name:     "self",
+			Prefix:   "GRPC_CLIENT_SELF_",
+			Settings: grpcx.ClientSettings{Target: lis.Addr().String(), Timeout: 5 * time.Second},
+		}}
+	})
+	app.GRPC.Server.RegisterService(&tracedServiceDesc, struct{}{})
+	{{- if .Full }}
+	app.GRPC.Auth.Service(tracedServiceDesc.ServiceName, grpcauth.Public)
+	{{- end }}
+	go func() { _ = app.GRPC.Server.Serve(lis) }()
+	conn, err := app.dialGrpc("self")
+	suite.Require().NoError(err)
+	ctx, request := app.Tracing.Tracer("test").Start(context.Background(), "request")
+
+	suite.Require().NoError(conn.Invoke(ctx, "/test.Traced/Check", new(emptypb.Empty), new(emptypb.Empty)))
+	request.End()
+	app.GRPC.Server.GracefulStop() // the span of the call ends with it
+	app.Close()
+
+	client := collector.span("test.Traced/Check", tracepb.Span_SPAN_KIND_CLIENT)
+	server := collector.span("test.Traced/Check", tracepb.Span_SPAN_KIND_SERVER)
+	suite.Require().NotNil(client, "%v", collector.names())
+	suite.Require().NotNil(server, "%v", collector.names())
+	suite.Equal(request.SpanContext().SpanID().String(), spanID(client.GetParentSpanId()), "the call is a child of the request")
+	suite.Equal(client.GetSpanId(), server.GetParentSpanId(), "the server continues the client's trace")
+	suite.Equal(client.GetTraceId(), server.GetTraceId())
+}
+{{- end }}
+
+func (suite *tracingTestSuite) Test_GivenAnInvalidEndpoint_WhenNew_ThenFails() {
+	cfg := testConfig()
+	cfg.Tracing = tracex.Settings{Endpoint: "localhost:4317", ServiceName: "shop"}
+
+	app, err := New(cfg)
+
+	suite.ErrorContains(err, `invalid endpoint "localhost:4317"`)
+	suite.Nil(app)
+}
+
+func (suite *tracingTestSuite) Test_GivenAnAppWithoutTracing_WhenClose_ThenNothingHappens() {
+	app := &App{Config: &config.Config{}, Logger: suite.log}
+
+	suite.NotPanics(app.closeTracing)
+	suite.Empty(suite.logs.Records())
+}

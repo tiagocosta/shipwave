@@ -1,0 +1,163 @@
+package messaging
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/tiagocosta/shipwave/pkg/metricx"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
+)
+
+// The instruments of the messaging: the publishing and the processing, as
+// the semantic conventions name them, and the outbox, which they do not.
+const (
+	// PublishDuration is the duration of each publishing of the relay, until
+	// the broker confirms it, by exchange and routing key (the event).
+	PublishDuration = "messaging.client.operation.duration"
+	// ProcessDuration is the duration of each message the consumers process,
+	// by queue and outcome (see Outcome*).
+	ProcessDuration = "messaging.process.duration"
+	// OutboxPending is the number of events of the outbox not published yet.
+	OutboxPending = "messaging.outbox.pending"
+	// OutboxOldestAge is how long the oldest of them has waited, in seconds.
+	OutboxOldestAge = "messaging.outbox.oldest_age"
+)
+
+// The outcomes of a message the consumers processed (outcome).
+const (
+	// OutcomeProcessed is a message its handler processed, or one processed
+	// before, which the inbox ignored: acked.
+	OutcomeProcessed = "processed"
+	// OutcomeRetried is a failed message sent to a retry queue.
+	OutcomeRetried = "retried"
+	// OutcomeDeadLettered is a failed message sent to the dead letter queue,
+	// for good: someone must look at it.
+	OutcomeDeadLettered = "dead-lettered"
+	// OutcomeRequeued is a failed message that could not be sent to its
+	// retry, returned to its queue.
+	OutcomeRequeued = "requeued"
+)
+
+// outboxStatsTimeout bounds the query of the outbox at each export.
+const outboxStatsTimeout = 5 * time.Second
+
+const meterName = "{{ .AppName }}/internal/framework/messaging"
+
+var rabbitmq = attribute.String("messaging.system", "rabbitmq")
+
+func meter(provider metric.MeterProvider) metric.Meter {
+	if provider == nil {
+		provider = noop.NewMeterProvider()
+	}
+	return provider.Meter(meterName)
+}
+
+func newPublishDuration(provider metric.MeterProvider) metric.Float64Histogram {
+	h, err := meter(provider).Float64Histogram(PublishDuration,
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of the publishing of the events, until the broker confirms them."),
+		metric.WithExplicitBucketBoundaries(metricx.DurationBuckets...))
+	if err != nil {
+		otel.Handle(err)
+	}
+	return h
+}
+
+func newProcessDuration(provider metric.MeterProvider) metric.Float64Histogram {
+	h, err := meter(provider).Float64Histogram(ProcessDuration,
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of the processing of the messages, by outcome."),
+		metric.WithExplicitBucketBoundaries(metricx.DurationBuckets...))
+	if err != nil {
+		otel.Handle(err)
+	}
+	return h
+}
+
+// recordPublish measures a publishing to exchange of an event called topic,
+// begun at start. A failed one has error.type: timeout when the broker did
+// not confirm in time, _OTHER for any other failure.
+func recordPublish(ctx context.Context, h metric.Float64Histogram, start time.Time, exchange, topic string, err error) {
+	attrs := []attribute.KeyValue{
+		rabbitmq,
+		attribute.String("messaging.operation.name", "publish"),
+		attribute.String("messaging.operation.type", "send"),
+		attribute.String("messaging.destination.name", exchange),
+		attribute.String("messaging.rabbitmq.destination.routing_key", topic),
+	}
+	switch {
+	case err == nil:
+	case errors.Is(err, context.DeadlineExceeded):
+		attrs = append(attrs, attribute.String("error.type", "timeout"))
+	default:
+		attrs = append(attrs, attribute.String("error.type", "_OTHER"))
+	}
+	h.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
+}
+
+// recordProcess measures a message of queue, processed from start with
+// outcome.
+func recordProcess(ctx context.Context, h metric.Float64Histogram, start time.Time, queue, outcome string) {
+	h.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
+		rabbitmq,
+		attribute.String("messaging.operation.name", "process"),
+		attribute.String("messaging.operation.type", "process"),
+		attribute.String("messaging.destination.name", queue),
+		attribute.String("outcome", outcome),
+	))
+}
+
+// OutboxStats tells the events of the outbox not published yet (see
+// gormrepo.OutboxRepository).
+type OutboxStats interface {
+	// PendingStats returns how many they are and when the oldest was stored;
+	// the zero time when there is none.
+	PendingStats(ctx context.Context) (count int64, oldest time.Time, err error)
+}
+
+// MeasureOutbox measures the outbox at each export: the events not
+// published yet (OutboxPending) and how long the oldest has waited
+// (OutboxOldestAge). They grow while the broker is down or the relay cannot
+// keep up. Every instance of the app measures the same table: aggregate them
+// with max, not sum. A failed query, as with the database down, is logged by
+// OpenTelemetry's error handler ("opentelemetry failed"), and those measures
+// are left out of that export; the others still go.
+func MeasureOutbox(provider metric.MeterProvider, outbox OutboxStats) error {
+	m := meter(provider)
+	pending, err := m.Int64ObservableGauge(OutboxPending,
+		metric.WithUnit("{event}"),
+		metric.WithDescription("The events of the outbox not published yet."))
+	if err != nil {
+		return err
+	}
+	age, err := m.Float64ObservableGauge(OutboxOldestAge,
+		metric.WithUnit("s"),
+		metric.WithDescription("How long the oldest event of the outbox not published yet has waited."))
+	if err != nil {
+		return err
+	}
+	_, err = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		ctx, cancel := context.WithTimeout(ctx, outboxStatsTimeout)
+		defer cancel()
+		count, oldest, err := outbox.PendingStats(ctx)
+		if err != nil {
+			// reported here, not returned: an error of a callback drops the
+			// whole export, the other metrics too
+			otel.Handle(fmt.Errorf("measure the outbox: %w", err))
+			return nil
+		}
+		o.ObserveInt64(pending, count)
+		var waited float64
+		if count > 0 {
+			waited = max(0, time.Since(oldest).Seconds())
+		}
+		o.ObserveFloat64(age, waited)
+		return nil
+	}, pending, age)
+	return err
+}

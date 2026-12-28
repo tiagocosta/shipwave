@@ -1,0 +1,145 @@
+services:
+
+#  start Postgres, and ensure that data is stored to a mounted volume
+  postgres:
+    image: 'postgres:13.4'
+    ports:
+      - "5432:5432"
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: {{ .ProjectName }}
+    volumes:
+      - ./db-data/postgres/:/var/lib/postgresql/data/
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d {{ .ProjectName }}"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  #  start Redis, and ensure that data is stored to a mounted volume
+  redis:
+    image: 'redis:alpine'
+    ports:
+      - "6379:6379"
+    restart: always
+    volumes:
+      - ./db-data/redis/:/data
+
+  #  start MariaDB, and ensure that data is stored to a mounted volume
+  mariadb:
+    image: 'mariadb:10.6'
+    ports:
+      - "3306:3306"
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: password
+      MYSQL_DATABASE: {{ .ProjectName }}
+      MYSQL_USER: mariadb
+      MYSQL_PASSWORD: password
+
+    volumes:
+      - ./db-data/mariadb:/docker-entrypoint-initdb.d
+{{- if .Messaging }}
+
+  #  start RabbitMQ, with the management UI on http://localhost:15672
+  #  (guest/guest), and ensure that data is stored to a mounted volume
+  rabbitmq:
+    image: 'rabbitmq:4-management-alpine'
+    # RabbitMQ keeps its data per node name, which comes from the hostname
+    hostname: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    restart: always
+    volumes:
+      - ./db-data/rabbitmq/:/var/lib/rabbitmq/
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+{{- end }}
+{{- if .Tracing }}
+
+  #  start Jaeger, which takes the spans of the app over OTLP (gRPC on 4317,
+  #  HTTP on 4318) and shows the traces on http://localhost:16686. It keeps
+  #  them in memory: they are lost when it stops
+  jaeger:
+    image: 'jaegertracing/jaeger:2.23.0'
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+    restart: always
+{{- end }}
+{{- if .Metrics }}
+
+  #  start Prometheus, which takes the metrics of the app over OTLP on
+  #  http://localhost:9090/api/v1/otlp/v1/metrics and queries them on
+  #  http://localhost:9090. It keeps them in the container: they are lost when
+  #  it is removed (Prometheus runs as nobody, which a folder of the host
+  #  created by Docker does not let write)
+  prometheus:
+    image: 'prom/prometheus:v3.17.0'
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-otlp-receiver
+    ports:
+      - "9090:9090"
+    restart: always
+{{- end }}
+
+  #  the app and its migrations, in the images of make docker-build: only with
+  #  the app profile (make start_compose_app), so docker compose up -d starts
+  #  the services alone, for the app run with go run ./cmd. The migrations
+  #  run once, on the postgres service, then the app starts, with the
+  #  variables of .env and the hosts of the services
+  migrate:
+    profiles: [app]
+    image: '${IMAGE:-{{ .ProjectName }}}-migrate:${VERSION:-dev}'
+    build:
+      context: .
+      dockerfile: Dockerfile.migrate
+    environment:
+      DATABASE_MIGRATE_URL: ${DATABASE_MIGRATE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  app:
+    profiles: [app]
+    image: '${IMAGE:-{{ .ProjectName }}}:${VERSION:-dev}'
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    env_file: .env
+    environment:
+      DATABASE_HOST: postgres
+      DATABASE_PORT: "5432"
+      REDIS_HOST: redis:6379
+      {{- if .Messaging }}
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      {{- end }}
+      {{- if .Tracing }}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      {{- end }}
+      {{- if .Metrics }}
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://prometheus:9090/api/v1/otlp/v1/metrics
+      {{- end }}
+    ports:
+      - "${HTTP_SERVER_PORT:-4000}:${HTTP_SERVER_PORT:-4000}"
+    # more than APP_SHUTDOWN_DELAY and APP_SHUTDOWN_TIMEOUT, so the app
+    # finishes its requests on docker compose stop
+    stop_grace_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+      {{- if .Messaging }}
+      rabbitmq:
+        condition: service_healthy
+      {{- end }}

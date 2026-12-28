@@ -1,0 +1,33 @@
+package handlers
+
+import (
+	"net/http"
+)
+
+type {{ lowerCamel .EntityName }}Request struct {
+	// add the request fields here
+}
+
+type {{ lowerCamel .EntityName }}Response struct {
+	// add the response fields here
+}
+
+type {{ camel .EntityName }}Handler struct {
+	// add handler dependencies here (e.g. a usecase)
+}
+
+func New{{ camel .EntityName }}Handler() *{{ camel .EntityName }}Handler {
+	return &{{ camel .EntityName }}Handler{}
+}
+
+func (h *{{ camel .EntityName }}Handler) {{ camel .EntityName }}(w http.ResponseWriter, r *http.Request) {
+	var req {{ lowerCamel .EntityName }}Request
+	if err := decodeJSON(w, r, &req); err != nil {
+		RespondValidationError(w, err)
+		return
+	}
+
+	// invoke the usecase Execute method
+
+	RespondSuccess(w, {{ lowerCamel .EntityName }}Response{})
+}

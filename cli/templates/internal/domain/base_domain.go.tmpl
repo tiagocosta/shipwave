@@ -1,0 +1,42 @@
+package domain
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// Err{{ camel .EntityName }}NotFound is returned by the repositories when the {{ .EntityName }} does not exist.
+var Err{{ camel .EntityName }}NotFound = fmt.Errorf("{{ .EntityName }} %w", ErrNotFound)
+
+type {{ camel .EntityName }} struct {
+	ID        uint
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type {{ camel .EntityName }}Repository interface {
+	FindAll(ctx context.Context, params PaginationParams) (*PaginatedResult[{{ camel .EntityName }}], error)
+	FindById(ctx context.Context, id uint) (*{{ camel .EntityName }}, error)
+	Update(ctx context.Context, entity *{{ camel .EntityName }}) error
+	Delete(ctx context.Context, id uint) error
+	Create(ctx context.Context, entity *{{ camel .EntityName }}) (uint, error)
+}
+
+func New{{ camel .EntityName }}() (*{{ camel .EntityName }}, error) {
+	now := time.Now()
+	entity := {{ camel .EntityName }}{
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	if err := entity.Validate(); err != nil {
+		return nil, err
+	}
+
+	return &entity, nil
+}
+
+func (u *{{ camel .EntityName }}) Validate() error {
+	return nil
+}

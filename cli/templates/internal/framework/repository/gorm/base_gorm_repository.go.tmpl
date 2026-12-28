@@ -1,0 +1,106 @@
+package gormrepo
+
+import (
+	"context"
+
+	"{{ .AppName }}/internal/domain"
+	"{{ .AppName }}/internal/framework/models"
+	"gorm.io/gorm"
+)
+
+type {{ lowerCamel .EntityName }}Repo struct {
+	db *gorm.DB
+}
+
+func New{{ camel .EntityName }}Repository(db *gorm.DB) domain.{{ camel .EntityName }}Repository {
+	return &{{ lowerCamel .EntityName }}Repo{db: db}
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) Create(ctx context.Context, entity *domain.{{ camel .EntityName }}) (uint, error) {
+	record := models.{{ camel .EntityName }}ModelFromDomain(entity)
+
+	if err := conn(ctx, r.db).Create(record).Error; err != nil {
+		return 0, err
+	}
+
+	record.{{ camel .EntityName }}ModelUpdateDomain(entity)
+
+	return record.ID, nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) FindAll(ctx context.Context, params domain.PaginationParams) (*domain.PaginatedResult[domain.{{ camel .EntityName }}], error) {
+	var records []models.{{ camel .EntityName }}Model
+	var total int64
+
+	query := conn(ctx, r.db).Model(&models.{{ camel .EntityName }}Model{})
+
+	if err := query.Count(&total).Error; err != nil {
+		return nil, err
+	}
+
+	offset := (params.Page - 1) * params.PageSize
+	if err := query.Limit(params.PageSize).Offset(offset).Order("id ASC").Find(&records).Error; err != nil {
+		return nil, err
+	}
+
+	totalPages := int((total + int64(params.PageSize) - 1) / int64(params.PageSize))
+
+	var entities []domain.{{ camel .EntityName }}
+	for _, rec := range records {
+		entity := rec.{{ camel .EntityName }}ModelToDomain()
+		entities = append(entities, *entity)
+	}
+
+	return &domain.PaginatedResult[domain.{{ camel .EntityName }}]{
+		Items:      entities,
+		TotalItems: total,
+		Page:       params.Page,
+		PageSize:   params.PageSize,
+		TotalPages: totalPages,
+	}, nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) FindById(ctx context.Context, id uint) (*domain.{{ camel .EntityName }}, error) {
+	var record models.{{ camel .EntityName }}Model
+	if err := conn(ctx, r.db).Find(&record, id).Error; err != nil {
+		return nil, err
+	}
+
+	if record.ID == 0 {
+		return nil, domain.Err{{ camel .EntityName }}NotFound
+	}
+
+	entity := record.{{ camel .EntityName }}ModelToDomain()
+
+	return entity, nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) Update(ctx context.Context, entity *domain.{{ camel .EntityName }}) error {
+	record := models.{{ camel .EntityName }}ModelFromDomain(entity)
+	if err := conn(ctx, r.db).
+		Model(&models.{{ camel .EntityName }}Model{}).
+		Where("id = ?", record.ID).
+		// every column, so a zero value, such as false or "", is stored too;
+		// the id and the creation time do not change
+		Select("*").
+		Omit("id", "created_at").
+		UpdateColumns(record).
+		Error; err != nil {
+		return err
+	}
+
+	record.{{ camel .EntityName }}ModelUpdateDomain(entity)
+
+	return nil
+}
+
+func (r *{{ lowerCamel .EntityName }}Repo) Delete(ctx context.Context, id uint) error {
+	result := conn(ctx, r.db).Delete(&models.{{ camel .EntityName }}Model{}, id)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return domain.Err{{ camel .EntityName }}NotFound
+	}
+	return nil
+}

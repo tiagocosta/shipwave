@@ -1,0 +1,47 @@
+package servers
+
+import (
+	"context"
+
+	"{{ .AppName }}/internal/framework/grpc/{{ .GRPCPackage }}v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+var _ {{ .GRPCPackage }}v1.{{ .EntityName }}ServiceServer = (*{{ .EntityName }}Server)(nil)
+
+// {{ .EntityName }}Server serves the {{ .GRPCPackage }}.v1.{{ .EntityName }}Service service: the
+// gRPC adapter of the usecases, as the handlers are the HTTP one. Its methods
+// turn the request into a usecase call, and its errors into gRPC status
+// codes (see statusError). The methods not written yet answer Unimplemented.
+type {{ .EntityName }}Server struct {
+	{{ .GRPCPackage }}v1.Unimplemented{{ .EntityName }}ServiceServer
+}
+
+// New{{ .EntityName }}Server creates the server; give it the usecases it calls.
+func New{{ .EntityName }}Server() *{{ .EntityName }}Server {
+	return &{{ .EntityName }}Server{}
+}
+
+// Get{{ .EntityName }} is the example method of the .proto: replace it with the
+// service's own methods.
+{{- if .Full }}
+//
+// When the auth rule of the service requires an access token, its user is
+// auth.GetAuthenticatedUser(ctx).
+{{- end }}
+func (s *{{ .EntityName }}Server) Get{{ .EntityName }}(ctx context.Context, req *{{ .GRPCPackage }}v1.Get{{ .EntityName }}Request) (*{{ .GRPCPackage }}v1.Get{{ .EntityName }}Response, error) {
+	if req.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+
+	// call the usecase here, and answer its errors with statusError: a
+	// domain.Error gets the code of its kind, such as codes.NotFound for
+	// domain.ErrNotFound, and any other error codes.Internal
+	//
+	//	{{ lowerCamel .EntityName }}, err := s.get{{ .EntityName }}.Execute(ctx, req.GetId())
+	//	if err != nil {
+	//		return nil, statusError(ctx, err)
+	//	}
+	return &{{ .GRPCPackage }}v1.Get{{ .EntityName }}Response{Id: req.GetId()}, nil
+}

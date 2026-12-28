@@ -1,0 +1,234 @@
+package routes
+
+import (
+	"encoding/json"
+	{{- if .Tracing }}
+	"log/slog"
+	{{- end }}
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
+	{{- if .Tracing }}
+	"github.com/tiagocosta/shipwave/pkg/httpmw"
+	"github.com/tiagocosta/shipwave/pkg/tracex"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	{{- end }}
+)
+
+// Route is a registered route: its method and full path pattern.
+type Route struct {
+	Method string
+	Path   string
+}
+
+// listRoutes returns the routes of the app's router, as NewRouter returns it,
+// with the full path of the routes of its subrouters.
+func listRoutes(t *testing.T, h http.Handler) []Route {
+	t.Helper()
+	router, ok := h.(chi.Routes)
+	require.True(t, ok, "the app's router must be a chi router, got %T", h)
+
+	var routes []Route
+	err := chi.Walk(router, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		routes = append(routes, Route{Method: method, Path: route})
+		return nil
+	})
+	require.NoError(t, err)
+	return routes
+}
+
+type routerTestSuite struct {
+	suite.Suite
+	router *chi.Mux
+	calls  []string
+}
+
+func TestRouterTestSuite(t *testing.T) {
+	suite.Run(t, new(routerTestSuite))
+}
+
+func (suite *routerTestSuite) SetupTest() {
+	suite.router = newRouter()
+	suite.calls = nil
+}
+
+// track is a middleware that records its name and calls the next handler.
+func (suite *routerTestSuite) track(name string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			suite.calls = append(suite.calls, name)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func (suite *routerTestSuite) handler(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		suite.calls = append(suite.calls, name)
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func (suite *routerTestSuite) serve(method, path string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	suite.router.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	return rec
+}
+
+func (suite *routerTestSuite) errorCode(rec *httptest.ResponseRecorder) string {
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	suite.Equal("application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &body), rec.Body.String())
+	suite.NotEmpty(body.Error.Message)
+	return body.Error.Code
+}
+
+func (suite *routerTestSuite) Test_GivenGroups_WhenServe_ThenPrefixesAndMiddlewaresAreCombinedInOrder() {
+	suite.router.Route("/api", func(api chi.Router) {
+		api.Use(suite.track("api"))
+		api.Group(func(admin chi.Router) {
+			admin.Use(suite.track("admin"))
+			admin.Get("/admin/stats", suite.handler("stats"))
+		})
+		api.Get("/ping", suite.handler("ping"))
+	})
+
+	suite.Equal(http.StatusOK, suite.serve(http.MethodGet, "/api/admin/stats").Code)
+	suite.Equal([]string{"api", "admin", "stats"}, suite.calls)
+
+	suite.calls = nil
+	suite.Equal(http.StatusOK, suite.serve(http.MethodGet, "/api/ping").Code)
+	suite.Equal([]string{"api", "ping"}, suite.calls, "a group's middleware does not run on the routes around it")
+}
+
+func (suite *routerTestSuite) Test_GivenAMiddlewareThatStops_WhenServe_ThenTheHandlerDoesNotRun() {
+	deny := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusForbidden) })
+	}
+	suite.router.With(deny).Get("/secret", suite.handler("secret"))
+
+	suite.Equal(http.StatusForbidden, suite.serve(http.MethodGet, "/secret").Code)
+	suite.Empty(suite.calls)
+}
+
+// The handlers read the path parameters with r.PathValue, whatever the router.
+func (suite *routerTestSuite) Test_GivenAPathParameter_WhenServe_ThenTheHandlerReadsItWithPathValue() {
+	var id string
+	suite.router.Route("/api", func(api chi.Router) {
+		api.Get("/things/{id}", func(w http.ResponseWriter, r *http.Request) {
+			id = r.PathValue("id")
+		})
+	})
+
+	suite.serve(http.MethodGet, "/api/things/42")
+
+	suite.Equal("42", id)
+}
+
+func (suite *routerTestSuite) Test_GivenAGetRoute_WhenHead_ThenItIsServed() {
+	suite.router.Get("/health", suite.handler("health"))
+
+	suite.Equal(http.StatusOK, suite.serve(http.MethodHead, "/health").Code)
+	suite.Equal([]string{"health"}, suite.calls)
+}
+
+func (suite *routerTestSuite) Test_GivenNoRoute_WhenServe_ThenNotFoundInJSON() {
+	suite.router.Get("/health", suite.handler("health"))
+	suite.router.Route("/api", func(api chi.Router) {
+		api.Get("/ping", suite.handler("ping"))
+	})
+
+	// the subrouter of /api answers too
+	for _, path := range []string{"/nope", "/api/nope", "/health/", "/api/ping/"} {
+		rec := suite.serve(http.MethodGet, path)
+
+		suite.Equal(http.StatusNotFound, rec.Code, path)
+		suite.Equal("ROUTE_NOT_FOUND", suite.errorCode(rec), path)
+	}
+	suite.Empty(suite.calls)
+}
+
+func (suite *routerTestSuite) Test_GivenAnotherMethod_WhenServe_ThenMethodNotAllowedInJSON() {
+	suite.router.Get("/items", suite.handler("GET"))
+	suite.router.Post("/items", suite.handler("POST"))
+	suite.router.Delete("/items", suite.handler("DELETE"))
+	suite.router.Route("/api", func(api chi.Router) {
+		api.Get("/items/{id}", suite.handler("GET"))
+		api.Put("/items/{id}", suite.handler("PUT"))
+	})
+
+	for path, allow := range map[string]string{
+		"/items":        "GET, HEAD, POST, DELETE",
+		"/api/items/42": "GET, HEAD, PUT",
+		// chi routes the escaped path: "a%2Fb" is one parameter
+		"/api/items/a%2Fb": "GET, HEAD, PUT",
+	} {
+		for _, method := range []string{http.MethodPatch, "PROPFIND"} {
+			rec := suite.serve(method, path)
+
+			suite.Equal(http.StatusMethodNotAllowed, rec.Code, "%s %s", method, path)
+			suite.Equal("METHOD_NOT_ALLOWED", suite.errorCode(rec), "%s %s", method, path)
+			suite.Equal(allow, rec.Header().Get("Allow"), "%s %s", method, path)
+		}
+	}
+	suite.Empty(suite.calls)
+}
+
+func (suite *routerTestSuite) Test_GivenRoutes_WhenList_ThenTheyHaveTheirFullPath() {
+	suite.router.Get("/health", suite.handler("health"))
+	suite.router.Route("/api", func(api chi.Router) {
+		api.Post("/users", suite.handler("create"))
+		api.Delete("/users/{id}", suite.handler("delete"))
+	})
+
+	want := []Route{
+		{Method: "GET", Path: "/health"},
+		{Method: "POST", Path: "/api/users"},
+		{Method: "DELETE", Path: "/api/users/{id}"},
+	}
+	suite.ElementsMatch(want, listRoutes(suite.T(), suite.router))
+}
+{{- if .Tracing }}
+
+// traced serves a request to method and path inside the tracing and the
+// panic recovery, as the server does, and returns its span. In between, a
+// middleware passes on a copy of the request, as one that adds to the context
+// does: the router names the span itself, from the request it gets.
+func (suite *routerTestSuite) traced(method, path string) sdktrace.ReadOnlySpan {
+	spans := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	copied := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { next.ServeHTTP(w, r.WithContext(r.Context())) })
+	}
+	handler := httpmw.Chain(tracex.HTTP(provider), copied, httpmw.Recovery(slog.New(slog.DiscardHandler)))(suite.router)
+
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, path, nil))
+
+	suite.Require().Len(spans.Ended(), 1)
+	return spans.Ended()[0]
+}
+
+func (suite *routerTestSuite) Test_GivenARoute_WhenServedTraced_ThenTheSpanIsNamedAfterIt() {
+	suite.router.Route("/api", func(api chi.Router) {
+		api.Get("/things/{id}", suite.handler("thing"))
+		api.Get("/boom", func(http.ResponseWriter, *http.Request) { panic("boom") })
+	})
+
+	suite.Equal("GET /api/things/{id}", suite.traced(http.MethodGet, "/api/things/42").Name(), "the route, not the path")
+	suite.Equal("HEAD /api/things/{id}", suite.traced(http.MethodHead, "/api/things/42").Name())
+	suite.Equal("GET /api/boom", suite.traced(http.MethodGet, "/api/boom").Name(), "even when the handler panics")
+	suite.Equal("GET", suite.traced(http.MethodGet, "/nowhere").Name(), "no route matched")
+	suite.Equal("GET", suite.traced(http.MethodGet, "/api/nowhere").Name(), "no route matched in a subrouter")
+	suite.Equal("DELETE", suite.traced(http.MethodDelete, "/api/things/42").Name(), "no route of the method")
+}
+{{- end }}

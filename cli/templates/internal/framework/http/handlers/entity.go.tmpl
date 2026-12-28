@@ -1,0 +1,152 @@
+{{- $E := camel .EntityName -}}
+{{- $e := lowerCamel .EntityName -}}
+{{- $path := kebabPlural .EntityName -}}
+package handlers
+
+import (
+	"net/http"
+	"time"
+
+	"{{ .AppName }}/internal/domain"
+	"{{ .AppName }}/internal/usecase"
+)
+
+// {{ $e }}Request is the body of POST and PUT /{{ $path }}: the fields a client
+// sets, with their `validate` rules.
+type {{ $e }}Request struct {
+	// Name string `json:"name" validate:"required"`
+}
+
+// applyTo sets the fields of the request on entity.
+func (req *{{ $e }}Request) applyTo(entity *domain.{{ $E }}) {
+	// entity.Name = req.Name
+}
+
+type {{ $e }}Response struct {
+	ID        uint      `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func to{{ $E }}Response(entity *domain.{{ $E }}) {{ $e }}Response {
+	return {{ $e }}Response{
+		ID:        entity.ID,
+		CreatedAt: entity.CreatedAt,
+		UpdatedAt: entity.UpdatedAt,
+	}
+}
+
+// {{ $E }}Usecases are the usecases of {{ $E }}Handler.
+type {{ $E }}Usecases struct {
+	Create *usecase.Create{{ $E }}Usecase
+	Get    *usecase.Get{{ $E }}ByIDUsecase
+	List   *usecase.List{{ $E }}Usecase
+	Update *usecase.Update{{ $E }}Usecase
+	Delete *usecase.Delete{{ $E }}Usecase
+}
+
+// {{ $E }}Handler serves the routes of /{{ $path }}.
+type {{ $E }}Handler struct {
+	uc {{ $E }}Usecases
+}
+
+func New{{ $E }}Handler(uc {{ $E }}Usecases) *{{ $E }}Handler {
+	return &{{ $E }}Handler{uc: uc}
+}
+
+// Create answers POST /{{ $path }} with 201 and the new {{ .EntityName }}.
+func (h *{{ $E }}Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var req {{ $e }}Request
+	if err := decodeJSON(w, r, &req); err != nil {
+		RespondValidationError(w, err)
+		return
+	}
+
+	entity, err := domain.New{{ $E }}()
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+	req.applyTo(entity)
+
+	created, err := h.uc.Create.Execute(r.Context(), entity)
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	RespondCreated(w, to{{ $E }}Response(created))
+}
+
+// Get answers GET /{{ $path }}/{id}.
+func (h *{{ $E }}Handler) Get(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	entity, err := h.uc.Get.Execute(r.Context(), id)
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	RespondSuccess(w, to{{ $E }}Response(entity))
+}
+
+// List answers GET /{{ $path }}?page=&page_size=.
+func (h *{{ $E }}Handler) List(w http.ResponseWriter, r *http.Request) {
+	params, err := pageQuery(r)
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	result, err := h.uc.List.Execute(r.Context(), params)
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	RespondSuccess(w, toPageResponse(result, to{{ $E }}Response))
+}
+
+// Update answers PUT /{{ $path }}/{id} with the changed {{ .EntityName }}.
+func (h *{{ $E }}Handler) Update(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	var req {{ $e }}Request
+	if err := decodeJSON(w, r, &req); err != nil {
+		RespondValidationError(w, err)
+		return
+	}
+
+	updated, err := h.uc.Update.Execute(r.Context(), id, req.applyTo)
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	RespondSuccess(w, to{{ $E }}Response(updated))
+}
+
+// Delete answers DELETE /{{ $path }}/{id} with 204.
+func (h *{{ $E }}Handler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	if err := h.uc.Delete.Execute(r.Context(), id); err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	RespondNoContent(w)
+}

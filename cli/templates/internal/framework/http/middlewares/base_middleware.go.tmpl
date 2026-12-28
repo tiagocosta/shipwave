@@ -1,0 +1,22 @@
+package middlewares
+
+import (
+	"net/http"
+)
+
+type {{ camel .EntityName }}Middleware struct {
+}
+
+func New{{ camel .EntityName }}Middleware() *{{ camel .EntityName }}Middleware {
+	return &{{ camel .EntityName }}Middleware{}
+}
+
+// Middleware has the net/http signature, which every router accepts.
+func (m *{{ camel .EntityName }}Middleware) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// middleware logic goes here; to stop the request, write the response
+		// and return without calling next
+
+		next.ServeHTTP(w, r)
+	})
+}

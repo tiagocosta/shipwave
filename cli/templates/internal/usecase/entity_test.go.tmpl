@@ -1,0 +1,169 @@
+{{- $E := camel .EntityName -}}
+{{- $e := lowerCamel .EntityName -}}
+package usecase
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/suite"
+	"{{ .AppName }}/internal/domain"
+	"{{ .AppName }}/internal/mocks"
+)
+
+type {{ $e }}UsecasesTestSuite struct {
+	suite.Suite
+	ctx  context.Context
+	repo *mocks.{{ $E }}RepositoryMock
+}
+
+func Test{{ $E }}UsecasesTestSuite(t *testing.T) {
+	suite.Run(t, new({{ $e }}UsecasesTestSuite))
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) SetupTest() {
+	suite.ctx = context.Background()
+	suite.repo = new(mocks.{{ $E }}RepositoryMock)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) TearDownTest() {
+	suite.repo.AssertExpectations(suite.T())
+}
+
+// stored is a {{ .EntityName }} as the repository returns it.
+func (suite *{{ $e }}UsecasesTestSuite) stored() *domain.{{ $E }} {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	return &domain.{{ $E }}{ID: 7, CreatedAt: at, UpdatedAt: at}
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenANew{{ $E }}_WhenCreate_ThenItIsSavedWithItsID() {
+	entity, err := domain.New{{ $E }}()
+	suite.Require().NoError(err)
+	suite.repo.On("Create", suite.ctx, entity).Return(7, nil).Once()
+
+	created, err := NewCreate{{ $E }}Usecase(suite.repo).Execute(suite.ctx, entity)
+
+	suite.Require().NoError(err)
+	suite.Same(entity, created)
+	suite.Equal(uint(7), created.ID)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenTheRepositoryFails_WhenCreate_ThenTheErrorIsReturned() {
+	failure := errors.New("database is down")
+	suite.repo.On("Create", suite.ctx, mock.Anything).Return(0, failure).Once()
+
+	created, err := NewCreate{{ $E }}Usecase(suite.repo).Execute(suite.ctx, &domain.{{ $E }}{})
+
+	suite.ErrorIs(err, failure)
+	suite.Nil(created)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenA{{ $E }}_WhenGet_ThenItIsReturned() {
+	entity := suite.stored()
+	suite.repo.On("FindById", suite.ctx, uint(7)).Return(entity, nil).Once()
+
+	got, err := NewGet{{ $E }}ByIDUsecase(suite.repo).Execute(suite.ctx, 7)
+
+	suite.Require().NoError(err)
+	suite.Same(entity, got)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenNo{{ $E }}_WhenGet_ThenNotFound() {
+	suite.repo.On("FindById", suite.ctx, uint(7)).Return(nil, domain.Err{{ $E }}NotFound).Once()
+
+	got, err := NewGet{{ $E }}ByIDUsecase(suite.repo).Execute(suite.ctx, 7)
+
+	suite.ErrorIs(err, domain.ErrNotFound)
+	suite.Nil(got)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenPaginationParams_WhenList_ThenThePageIsWithinTheLimits() {
+	cases := []struct {
+		name     string
+		given    domain.PaginationParams
+		expected domain.PaginationParams
+	}{
+		{"valid values are kept", domain.PaginationParams{Page: 3, PageSize: 25}, domain.PaginationParams{Page: 3, PageSize: 25}},
+		{"none asked is the first page of 10", domain.PaginationParams{}, domain.PaginationParams{Page: 1, PageSize: 10}},
+		{"page size of 100 is kept", domain.PaginationParams{Page: 1, PageSize: 100}, domain.PaginationParams{Page: 1, PageSize: 100}},
+		{"page size of 101 becomes 100", domain.PaginationParams{Page: 1, PageSize: 101}, domain.PaginationParams{Page: 1, PageSize: 100}},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			page := &domain.PaginatedResult[domain.{{ $E }}]{Page: tc.expected.Page, PageSize: tc.expected.PageSize}
+			repo := new(mocks.{{ $E }}RepositoryMock)
+			repo.On("FindAll", suite.ctx, tc.expected).Return(page, nil).Once()
+
+			got, err := NewList{{ $E }}Usecase(repo).Execute(suite.ctx, tc.given)
+
+			suite.Require().NoError(err)
+			suite.Same(page, got)
+			repo.AssertExpectations(suite.T())
+		})
+	}
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenTheRepositoryFails_WhenList_ThenTheErrorIsReturned() {
+	failure := errors.New("database is down")
+	suite.repo.On("FindAll", suite.ctx, mock.Anything).Return(nil, failure).Once()
+
+	got, err := NewList{{ $E }}Usecase(suite.repo).Execute(suite.ctx, domain.PaginationParams{})
+
+	suite.ErrorIs(err, failure)
+	suite.Nil(got)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenA{{ $E }}_WhenUpdate_ThenItIsChangedAndSaved() {
+	entity := suite.stored()
+	createdAt := entity.CreatedAt
+	suite.repo.On("FindById", suite.ctx, uint(7)).Return(entity, nil).Once()
+	suite.repo.On("Update", suite.ctx, entity).Return(nil).Once()
+
+	var changed *domain.{{ $E }}
+	updated, err := NewUpdate{{ $E }}Usecase(suite.repo).Execute(suite.ctx, 7, func(e *domain.{{ $E }}) { changed = e })
+
+	suite.Require().NoError(err)
+	suite.Same(entity, updated)
+	suite.Same(entity, changed, "the change is applied to the stored {{ .EntityName }}")
+	suite.Equal(createdAt, updated.CreatedAt)
+	suite.True(updated.UpdatedAt.After(createdAt), "the update time is now")
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenNo{{ $E }}_WhenUpdate_ThenNotFoundAndNothingIsSaved() {
+	suite.repo.On("FindById", suite.ctx, uint(7)).Return(nil, domain.Err{{ $E }}NotFound).Once()
+
+	updated, err := NewUpdate{{ $E }}Usecase(suite.repo).Execute(suite.ctx, 7, func(*domain.{{ $E }}) {
+		suite.Fail("no {{ .EntityName }} to change")
+	})
+
+	suite.ErrorIs(err, domain.ErrNotFound)
+	suite.Nil(updated)
+	suite.repo.AssertNotCalled(suite.T(), "Update", mock.Anything, mock.Anything)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenTheRepositoryFails_WhenUpdate_ThenTheErrorIsReturned() {
+	failure := errors.New("database is down")
+	suite.repo.On("FindById", suite.ctx, uint(7)).Return(suite.stored(), nil).Once()
+	suite.repo.On("Update", suite.ctx, mock.Anything).Return(failure).Once()
+
+	updated, err := NewUpdate{{ $E }}Usecase(suite.repo).Execute(suite.ctx, 7, func(*domain.{{ $E }}) {})
+
+	suite.ErrorIs(err, failure)
+	suite.Nil(updated)
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenA{{ $E }}_WhenDelete_ThenItIsDeleted() {
+	suite.repo.On("Delete", suite.ctx, uint(7)).Return(nil).Once()
+
+	suite.NoError(NewDelete{{ $E }}Usecase(suite.repo).Execute(suite.ctx, 7))
+}
+
+func (suite *{{ $e }}UsecasesTestSuite) Test_GivenNo{{ $E }}_WhenDelete_ThenNotFound() {
+	suite.repo.On("Delete", suite.ctx, uint(7)).Return(domain.Err{{ $E }}NotFound).Once()
+
+	suite.ErrorIs(NewDelete{{ $E }}Usecase(suite.repo).Execute(suite.ctx, 7), domain.ErrNotFound)
+}

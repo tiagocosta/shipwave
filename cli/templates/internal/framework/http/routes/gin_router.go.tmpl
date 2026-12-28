@@ -1,0 +1,120 @@
+package routes
+
+import (
+	"net/http"
+	"os"
+
+	"github.com/gin-gonic/gin"
+
+	"{{ .AppName }}/internal/framework/http/handlers"
+	{{- if .Metrics }}
+	"github.com/tiagocosta/shipwave/pkg/metricx"
+	{{- end }}
+	{{- if .Tracing }}
+	"github.com/tiagocosta/shipwave/pkg/tracex"
+	{{- end }}
+)
+
+// newRouter returns the gin engine of the app. Its paths have parameters such
+// as "/sessions/:session_id", which the handlers read with
+// r.PathValue("session_id") (see std). A request no route matches is answered
+// with the API's JSON error: 404, or 405 with the Allow header when the path
+// has routes for other methods. A path with a trailing slash is not
+// redirected: "/users/me/" is not found, as with the other routers.
+//
+// gin runs in release mode unless GIN_MODE says otherwise: shipwave already logs
+// the requests, in debug mode.
+{{- if or .Tracing .Metrics }} The route of each request goes to its
+// {{ if .Tracing }}span{{ if .Metrics }} and the measures{{ end }}{{ else }}measures{{ end }} (recordRoute).
+{{- end }}
+func newRouter() *gin.Engine {
+	if os.Getenv(gin.EnvGinMode) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+
+	// gin.New, not gin.Default: the server's middlewares already recover from
+	// panics and log the requests
+	r := gin.New()
+	{{- if or .Tracing .Metrics }}
+	r.Use(recordRoute)
+	{{- end }}
+	r.RedirectTrailingSlash = false
+	r.HandleMethodNotAllowed = true
+
+	r.NoRoute(func(c *gin.Context) {
+		handlers.RespondError(c.Writer, c.Request, handlers.ErrRouteNotFound)
+	})
+	// gin sets the Allow header before calling it
+	r.NoMethod(func(c *gin.Context) {
+		handlers.RespondError(c.Writer, c.Request, handlers.ErrMethodNotAllowed)
+	})
+
+	return r
+}
+
+{{- if or .Tracing .Metrics }}
+
+// recordRoute gives the route that matched the request, such as
+// "/users/:id", to its {{ if .Tracing }}span{{ if .Metrics }} and the measures{{ end }}{{ else }}measures{{ end }} (setRoute). gin matches the route before it runs the
+// handlers, so the route is there even when a handler panics.
+func recordRoute(c *gin.Context) {
+	if route := c.FullPath(); route != "" {
+		setRoute(c.Request, route)
+	}
+	c.Next()
+}
+{{- end }}
+
+// std adapts a net/http handler, such as the app's handlers, to gin. The path
+// parameters go to the request, so the handler reads them with r.PathValue,
+// as with the other routers.
+func std(h http.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		setPathValues(c)
+		h(c.Writer, c.Request)
+	}
+}
+
+// stdMiddleware adapts a net/http middleware, such as
+// middlewares.AuthMiddleware.Middleware, to gin. The request the middleware
+// passes on, with the values it put in the context, goes to the next
+// handlers; a middleware that does not call next stops the chain. The next
+// handlers write to gin's ResponseWriter: a middleware that replaces it, to
+// wrap the response, must be written for gin instead.
+func stdMiddleware(mw func(http.Handler) http.Handler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		setPathValues(c)
+
+		called := false
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			c.Request = r
+			c.Next()
+		})
+		mw(next).ServeHTTP(c.Writer, c.Request)
+
+		if !called {
+			c.Abort()
+		}
+	}
+}
+
+func setPathValues(c *gin.Context) {
+	for _, param := range c.Params {
+		c.Request.SetPathValue(param.Key, param.Value)
+	}
+}
+
+{{- if or .Tracing .Metrics }}
+
+// setRoute gives the route that matched req, such as "/users/{id}", to
+// {{ if .Tracing }}its span, named after it{{ if .Metrics }}, and to {{ end }}{{ end }}{{ if .Metrics }}its measures, labeled with it{{ end }}.
+func setRoute(req *http.Request, route string) {
+	{{- if .Tracing }}
+	tracex.SetRoute(req, route)
+	{{- end }}
+	{{- if .Metrics }}
+	metricx.SetRoute(req, route)
+	{{- end }}
+}
+{{- end }}

@@ -1,0 +1,59 @@
+package consumers
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+	"{{ .AppName }}/internal/framework/messaging"
+	"github.com/tiagocosta/shipwave/pkg/amqpx"
+)
+
+var _ messaging.Handler = (*{{ .EntityName }})(nil)
+
+{{ if .From -}}
+// {{ lowerCamel .EntityName }}Message is the body of the messages {{ .EntityName }} takes: the JSON
+// of the {{ .Event }} events of {{ .From }}, this app's copy of their contract.
+// Give it only the fields the consumer needs, with the json names {{ .From }}
+// gives them: the fields it does not declare are ignored, so {{ .From }} can add
+// fields without breaking it. A change that would break it comes as a new
+// event, which {{ .From }} publishes alongside the old one until its consumers
+// move.
+{{ else -}}
+// {{ lowerCamel .EntityName }}Message is the body of the messages {{ .EntityName }} takes: the JSON
+// of the {{ .Event }} events. Give it the fields the consumer needs, with the
+// json tags of the event. For an event of this app, decode its message
+// instead (messaging.<Event>Message, in messages.go).
+{{ end -}}
+type {{ lowerCamel .EntityName }}Message struct {
+	ID uint `json:"id"`
+}
+
+// {{ .EntityName }} consumes the {{ .Event }} events{{ with .From }} of {{ . }}{{ end }}, from messaging.{{ .EntityName }}Queue:
+// the messaging adapter of a use case, as the HTTP handlers are the HTTP one.
+// The consumers (messaging.Consumers) run it once per message, inside a
+// transaction with the message's record in the inbox.
+type {{ .EntityName }} struct {
+	// the use case it calls, given by the engine (registerConsumers)
+}
+
+func New{{ .EntityName }}() *{{ .EntityName }} {
+	return &{{ .EntityName }}{}
+}
+
+// Handle decodes the message and calls the use case, with ctx: the writes of
+// the repositories it calls join the transaction of the inbox. A nil error
+// acks the message. An error retries it (see the Retry of its queue), unless
+// the error cannot be fixed by a new attempt: amqpx.Permanent or a domain
+// error, which send it to the dead letter queue at once.
+func (c *{{ .EntityName }}) Handle(ctx context.Context, d amqp.Delivery) error {
+	var msg {{ lowerCamel .EntityName }}Message
+	if err := json.Unmarshal(d.Body, &msg); err != nil {
+		// a body that cannot be decoded never will be
+		return amqpx.Permanent(fmt.Errorf("decode %s: %w", d.Type, err))
+	}
+
+	// return c.usecase.Execute(ctx, msg.ID)
+	return nil
+}

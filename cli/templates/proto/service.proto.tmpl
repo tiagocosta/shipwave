@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package {{ .GRPCPackage }}.v1;
+
+// {{ .EntityName }}Service: describe what the service is for.
+//
+// Write its methods here, then run "make proto": the Go code goes in
+// internal/framework/grpc/{{ .GRPCPackage }}v1. Get{{ .EntityName }} is an example,
+// implemented by internal/framework/grpc/servers: replace it with the
+// service's own methods.
+service {{ .EntityName }}Service {
+  rpc Get{{ .EntityName }}(Get{{ .EntityName }}Request) returns (Get{{ .EntityName }}Response);
+}
+
+message Get{{ .EntityName }}Request {
+  string id = 1;
+}
+
+message Get{{ .EntityName }}Response {
+  string id = 1;
+}

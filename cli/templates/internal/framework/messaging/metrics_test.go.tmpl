@@ -1,0 +1,221 @@
+package messaging
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/stretchr/testify/suite"
+	"{{ .AppName }}/internal/domain"
+	"github.com/tiagocosta/shipwave/pkg/amqpx"
+	"github.com/tiagocosta/shipwave/pkg/logtest"
+	"github.com/tiagocosta/shipwave/pkg/metricx"
+	"github.com/tiagocosta/shipwave/pkg/metricx/metrictest"
+	"go.opentelemetry.io/otel"
+)
+
+// fakeOutboxStats answers the stats the test sets.
+type fakeOutboxStats struct {
+	count  int64
+	oldest time.Time
+	err    error
+}
+
+func (o *fakeOutboxStats) PendingStats(context.Context) (int64, time.Time, error) {
+	return o.count, o.oldest, o.err
+}
+
+type metricsTestSuite struct {
+	suite.Suite
+	provider *metricx.Provider
+	measures *metrictest.Recorder
+}
+
+func TestMetricsTestSuite(t *testing.T) {
+	suite.Run(t, new(metricsTestSuite))
+}
+
+func (suite *metricsTestSuite) SetupTest() {
+	suite.provider, suite.measures = metrictest.New(suite.T())
+}
+
+// Each publishing is measured, until the broker confirms it, by exchange and
+// event; one the broker does not confirm has error.type.
+func (suite *metricsTestSuite) Test_GivenEvents_WhenPublished_ThenEachIsMeasuredByEventAndTheFailedOneHasItsError() {
+	outbox, broker := &fakeOutbox{}, &fakeBroker{failOn: "orders.failed"}
+	log, _ := logtest.New()
+	relay := NewRelay(&fakeTransactor{}, outbox, broker, RelaySettings{
+		Exchange: "shop.events", Interval: time.Minute, BatchSize: 10, Retention: time.Hour, Metrics: suite.provider,
+	}, log)
+	outbox.add("orders.paid", "{}")
+	outbox.add("orders.paid", "{}")
+	outbox.add("orders.failed", "{}")
+
+	relay.drain(context.Background())
+
+	byEvent := map[string]uint64{}
+	for _, point := range suite.measures.Histogram(PublishDuration) {
+		suite.Equal("rabbitmq", point.Attrs["messaging.system"])
+		suite.Equal("publish", point.Attrs["messaging.operation.name"])
+		suite.Equal("send", point.Attrs["messaging.operation.type"])
+		suite.Equal("shop.events", point.Attrs["messaging.destination.name"])
+		event := point.Attrs["messaging.rabbitmq.destination.routing_key"].(string)
+		if errorType, ok := point.Attrs["error.type"]; ok {
+			event += " " + errorType.(string)
+		}
+		byEvent[event] += point.Count
+		suite.Equal(metricx.DurationBuckets, point.Bounds)
+	}
+	suite.Equal(map[string]uint64{"orders.paid": 2, "orders.failed _OTHER": 1}, byEvent)
+	suite.Equal("s", suite.measures.Metrics()[PublishDuration].Unit)
+}
+
+func (suite *metricsTestSuite) Test_GivenABrokerThatDoesNotConfirmInTime_WhenPublished_ThenItIsATimeout() {
+	outbox := &fakeOutbox{}
+	broker := &fakeBroker{err: context.DeadlineExceeded}
+	log, _ := logtest.New()
+	relay := NewRelay(&fakeTransactor{}, outbox, broker, RelaySettings{
+		Exchange: "shop.events", Interval: time.Minute, BatchSize: 10, Retention: time.Hour, Metrics: suite.provider,
+	}, log)
+	outbox.add("orders.paid", "{}")
+
+	relay.drain(context.Background())
+
+	points := suite.measures.Histogram(PublishDuration)
+	suite.Require().Len(points, 1)
+	suite.Equal("timeout", points[0].Attrs["error.type"])
+}
+
+// consumers returns the Consumers measured by the suite's provider, on
+// consumer.
+func (suite *metricsTestSuite) consumers(consumer *fakeConsumer) *Consumers {
+	inbox := newFakeInbox()
+	log, _ := logtest.New()
+	return NewConsumers(consumer, &inboxTransactor{inbox: inbox}, inbox, ConsumerSettings{
+		Prefetch: 1, Timeout: time.Second, Retention: time.Hour, Metrics: suite.provider,
+	}, log)
+}
+
+// outcomes returns the messages measured, by queue and outcome.
+func (suite *metricsTestSuite) outcomes() map[string]uint64 {
+	out := map[string]uint64{}
+	for _, point := range suite.measures.Histogram(ProcessDuration) {
+		suite.Equal("rabbitmq", point.Attrs["messaging.system"])
+		suite.Equal("process", point.Attrs["messaging.operation.name"])
+		suite.Equal(metricx.DurationBuckets, point.Bounds)
+		out[point.Attrs["messaging.destination.name"].(string)+" "+point.Attrs["outcome"].(string)] += point.Count
+	}
+	return out
+}
+
+// Each message is measured by queue and outcome: processed (a redelivered
+// one too, which the inbox ignores), retried, dead-lettered, or requeued
+// when it cannot be sent to its retry.
+func (suite *metricsTestSuite) Test_GivenMessages_WhenProcessed_ThenEachIsMeasuredByQueueAndOutcome() {
+	consumer := newFakeConsumer()
+	consumers := suite.consumers(consumer)
+	ok := route{queue: amqpx.Queue{Name: "billing.charge"}, handler: HandlerFunc(func(context.Context, amqp.Delivery) error { return nil })}
+	failing := route{queue: amqpx.Queue{Name: "billing.refund"}, handler: HandlerFunc(func(context.Context, amqp.Delivery) error {
+		return errors.New("database down")
+	})}
+	deliver := func(r route, id string) {
+		consumers.process(context.Background(), r, amqp.Delivery{Acknowledger: &acker{}, MessageId: id})
+	}
+
+	deliver(ok, "m-1")
+	deliver(ok, "m-1") // delivered again: ignored, and acked
+	deliver(failing, "m-2")
+	consumer.outcome = amqpx.DeadLettered
+	deliver(failing, "m-3")
+	consumer.failErr = errors.New("broker down")
+	deliver(failing, "m-4")
+
+	suite.Equal(map[string]uint64{
+		"billing.charge " + OutcomeProcessed:    2,
+		"billing.refund " + OutcomeRetried:      1,
+		"billing.refund " + OutcomeDeadLettered: 1,
+		"billing.refund " + OutcomeRequeued:     1,
+	}, suite.outcomes())
+	suite.Equal(amqpx.Retried.String(), OutcomeRetried, "the outcomes of amqpx")
+	suite.Equal(amqpx.DeadLettered.String(), OutcomeDeadLettered)
+}
+
+// A domain error goes to the dead letter queue at once, and a panic is a
+// failure as any other: both are measured.
+func (suite *metricsTestSuite) Test_GivenADomainErrorAndAPanic_WhenProcessed_ThenTheyAreMeasured() {
+	consumer := newFakeConsumer()
+	consumers := suite.consumers(consumer)
+	invalid := route{queue: amqpx.Queue{Name: "billing.charge"}, handler: HandlerFunc(func(context.Context, amqp.Delivery) error {
+		return domain.ErrInvalid
+	})}
+	panicking := route{queue: amqpx.Queue{Name: "billing.refund"}, handler: HandlerFunc(func(context.Context, amqp.Delivery) error {
+		panic("boom")
+	})}
+	consumer.outcome = amqpx.DeadLettered
+
+	consumers.process(context.Background(), invalid, amqp.Delivery{Acknowledger: &acker{}, MessageId: "m-1"})
+	consumers.process(context.Background(), panicking, amqp.Delivery{Acknowledger: &acker{}, MessageId: "m-2"})
+
+	suite.Equal(map[string]uint64{
+		"billing.charge " + OutcomeDeadLettered: 1,
+		"billing.refund " + OutcomeDeadLettered: 1,
+	}, suite.outcomes())
+}
+
+// The outbox is measured at each export: the events waiting and the age of
+// the oldest.
+func (suite *metricsTestSuite) Test_GivenPendingEvents_WhenCollected_ThenTheOutboxIsMeasured() {
+	stats := &fakeOutboxStats{count: 3, oldest: time.Now().Add(-90 * time.Second)}
+	suite.Require().NoError(MeasureOutbox(suite.provider, stats))
+
+	pending, age := suite.outbox()
+
+	suite.Equal(int64(3), pending)
+	suite.InDelta(90, age, 5, "seconds")
+	suite.Equal("{event}", suite.measures.Metrics()[OutboxPending].Unit)
+	suite.Equal("s", suite.measures.Metrics()[OutboxOldestAge].Unit)
+
+	stats.count, stats.oldest = 0, time.Time{}
+	pending, age = suite.outbox()
+	suite.Zero(pending)
+	suite.Zero(age, "nothing waits")
+}
+
+// A failed query leaves the measures of the outbox out, and reports the
+// error, but not the other measures: an error of the callback would drop
+// the whole export.
+func (suite *metricsTestSuite) Test_GivenTheOutboxCannotBeRead_WhenCollected_ThenItIsLeftOutAndTheRestGoes() {
+	var reported []error
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { reported = append(reported, err) }))
+	defer otel.SetErrorHandler(previous)
+	stats := &fakeOutboxStats{err: errors.New("database down")}
+	suite.Require().NoError(MeasureOutbox(suite.provider, stats))
+	other, err := suite.provider.Meter("test").Int64Counter("orders.created")
+	suite.Require().NoError(err)
+	other.Add(context.Background(), 1)
+
+	metrics := suite.measures.Metrics()
+
+	suite.NotContains(metrics, OutboxPending)
+	suite.NotContains(metrics, OutboxOldestAge)
+	suite.Contains(metrics, "orders.created", "the rest is exported")
+	suite.Require().Len(reported, 1)
+	suite.ErrorContains(reported[0], "measure the outbox: database down")
+
+	stats.err, stats.count, stats.oldest = nil, 1, time.Now()
+	pending, _ := suite.outbox()
+	suite.Equal(int64(1), pending, "measured again once it answers")
+}
+
+// outbox collects the measures of the outbox: the events waiting and the age
+// of the oldest.
+func (suite *metricsTestSuite) outbox() (int64, float64) {
+	pending := suite.measures.Gauge(OutboxPending)
+	age := suite.measures.FloatGauge(OutboxOldestAge)
+	suite.Require().Len(pending, 1)
+	suite.Require().Len(age, 1)
+	return pending[0].Value, age[0].Value
+}

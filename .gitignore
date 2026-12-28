@@ -1,0 +1,12 @@
+# shipwave built by "make build_cli"
+bin/
+
+# test coverage, from "make cover"
+coverage.out
+
+# macOS
+.DS_Store
+
+# VSCode: share the project settings, ignore the personal ones
+.vscode/*
+!.vscode/settings.json

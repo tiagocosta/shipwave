@@ -1,0 +1,54 @@
+package mocks
+
+import (
+	"context"
+
+	"github.com/stretchr/testify/mock"
+	"{{ .AppName }}/internal/domain"
+)
+
+var _ domain.{{ camel .EntityName }}Repository = (*{{ camel .EntityName }}RepositoryMock)(nil)
+
+type {{ camel .EntityName }}RepositoryMock struct {
+	mock.Mock
+}
+
+func (m *{{ camel .EntityName }}RepositoryMock) FindAll(ctx context.Context, params domain.PaginationParams) (*domain.PaginatedResult[domain.{{ camel .EntityName }}], error) {
+	args := m.Called(ctx, params)
+
+	var result *domain.PaginatedResult[domain.{{ camel .EntityName }}]
+	if args.Get(0) != nil {
+		result = args.Get(0).(*domain.PaginatedResult[domain.{{ camel .EntityName }}])
+	}
+
+	return result, args.Error(1)
+}
+
+func (m *{{ camel .EntityName }}RepositoryMock) FindById(ctx context.Context, id uint) (*domain.{{ camel .EntityName }}, error) {
+	args := m.Called(ctx, id)
+
+	var entity *domain.{{ camel .EntityName }}
+	if args.Get(0) != nil {
+		entity = args.Get(0).(*domain.{{ camel .EntityName }})
+	}
+
+	return entity, args.Error(1)
+}
+
+
+func (m *{{ camel .EntityName }}RepositoryMock) Update(ctx context.Context, entity *domain.{{ camel .EntityName }}) error {
+	args := m.Called(ctx, entity)
+
+	return args.Error(0)
+}
+
+func (m *{{ camel .EntityName }}RepositoryMock) Delete(ctx context.Context, id uint) error {
+	args := m.Called(ctx, id)
+	return args.Error(0)
+}
+
+func (m *{{ camel .EntityName }}RepositoryMock) Create(ctx context.Context, entity *domain.{{ camel .EntityName }}) (uint, error) {
+	args := m.Called(ctx, entity)
+
+	return uint(args.Int(0)), args.Error(1)
+}
