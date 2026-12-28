@@ -16,7 +16,7 @@ import (
 var (
 	// ErrNoGRPC is returned by the gRPC generators in a project created
 	// without --with-grpc.
-	ErrNoGRPC = errors.New("the project does not use gRPC: create it with 'shipwave new --with-grpc', or add gRPC by hand (see the README, Adding gRPC to an existing project)")
+	ErrNoGRPC = errors.New("the project does not use gRPC: create it with 'shipwave new --with-grpc', or add gRPC by hand (see 'Adding gRPC to an existing project' in the shipwave guide)")
 	// ErrInvalidServiceName is returned for a gRPC service name that does not
 	// start with a letter.
 	ErrInvalidServiceName = errors.New("invalid gRPC service name: use letters and digits, starting with a letter, such as billing or OrderItem")
