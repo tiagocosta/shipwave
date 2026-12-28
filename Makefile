@@ -15,9 +15,13 @@ lint:
 	@GOFLAGS=-tags=e2e go run $(MODERNIZE) ./cli/e2e/
 	@echo "lint ok"
 
+# E2E_TIMEOUT bounds the end-to-end tests: raise it on a slower machine, such as
+# a runner of the CI.
+E2E_TIMEOUT ?= 15m
+
 ## test_e2e: generates projects with the real CLI and builds, vets, tests and gofmt-checks them (slow)
 test_e2e:
-	@go test -tags e2e -count=1 -timeout 15m -v ./cli/e2e/
+	@go test -tags e2e -count=1 -timeout $(E2E_TIMEOUT) -v ./cli/e2e/
 
 ## cover: opens coverage in browser
 cover:

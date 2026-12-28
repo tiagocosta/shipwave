@@ -2,6 +2,7 @@
 
 **Production-ready Go services, from the first command to the deploy.**
 
+[![CI](https://github.com/tiagocosta/shipwave/actions/workflows/ci.yml/badge.svg)](https://github.com/tiagocosta/shipwave/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/tiagocosta/shipwave.svg)](https://pkg.go.dev/github.com/tiagocosta/shipwave)
 [![Go](https://img.shields.io/badge/go-1.26+-00ADD8?logo=go)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)

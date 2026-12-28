@@ -2735,6 +2735,9 @@ make lint       # gofmt, go vet and modernize
 ```
 
 - The tests use [testify](https://github.com/stretchr/testify) suites.
+- The CI of the repository (`.github/workflows/ci.yml`) runs `make lint`, the tests and
+  `make test_e2e` on each push to main, each tag and each pull request. `make test_e2e`
+  stops after `E2E_TIMEOUT` (15m); raise it on a slower machine.
 - `make lint` fails on a file gofmt would change and on the reports of
   `go vet`, and of [modernize](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize),
   the analyzer behind the editor's "modernize" hints (such as `errors.AsType` or

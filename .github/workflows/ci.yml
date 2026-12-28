@@ -1,0 +1,57 @@
+# The CI of shipwave, on GitHub Actions, on each push to main, each tag and each
+# pull request:
+#
+#   test  make lint (gofmt, go vet and modernize) and every test of the CLI and
+#         of the kit, against real database, Redis and RabbitMQ containers.
+#   e2e   the end-to-end tests: the real CLI generates projects for each
+#         combination of flags and routers, builds, vets, lints and tests them,
+#         runs them against real PostgreSQL, RabbitMQ, Jaeger and Prometheus,
+#         load-tests them with k6 and deploys one on a Kubernetes cluster (kind).
+#         protoc and its Go plugins are installed, so make proto and
+#         make grpc-service are tested too.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make lint
+      - run: go test -count=1 ./...
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # the tags too: the version of the CLI comes from them
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install protoc and its Go plugins
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - run: make test_e2e E2E_TIMEOUT=50m
