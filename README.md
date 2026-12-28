@@ -139,6 +139,20 @@ Docker · Kubernetes · GitHub Actions
 - [Deploy](docs/guide.md#deploy) and [load testing](docs/guide.md#load-testing)
 - [Status and known limitations](docs/guide.md#status-and-known-limitations)
 
+## Work with me
+
+shipwave is built by Tiago Silva, a backend engineer with 15+ years in production:
+the last 14 on a mission-critical federal budgeting platform, maintaining its Java
+monolith and building the Go microservices that are replacing it.
+
+I take on freelance work in Go and Java backends:
+
+- New REST or gRPC services, tested and ready to deploy
+- Migrating a Java monolith to Go microservices, step by step
+- Performance and reliability: PostgreSQL, caching, messaging, observability
+
+[Hire me on Upwork](https://www.upwork.com/freelancers/~015898f192a3d339e3)
+
 ## License
 
 shipwave is released under the [MIT License](LICENSE).
