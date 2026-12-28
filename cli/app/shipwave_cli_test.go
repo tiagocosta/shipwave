@@ -33,7 +33,7 @@ func (suite *shipwaveCliTestSuite) TestNewShipwaveCli() {
 	cli := NewShipwaveCli()
 
 	suite.Equal(wd, cli.RootPath)
-	suite.Equal(version, cli.Version)
+	suite.Equal(buildVersion(), cli.Version, "the version Go stamps into the binary")
 	suite.NotNil(cli.plur)
 	suite.Nil(cli.config, "config is only loaded on demand")
 }
@@ -57,7 +57,7 @@ func (suite *shipwaveCliTestSuite) TestGettersWithoutConfig() {
 func (suite *shipwaveCliTestSuite) TestNewApp() {
 	goLog := fakeGo(suite.T())
 	parent := suite.T().TempDir()
-	cli := &ShipwaveCli{RootPath: parent, Version: version}
+	cli := &ShipwaveCli{RootPath: parent, Version: DevelVersion}
 
 	suite.Require().NoError(cli.NewApp("github.com/acme/shop", "shop"))
 
@@ -813,7 +813,7 @@ func (suite *shipwaveCliTestSuite) newProject(opts ...NewAppOption) *ShipwaveCli
 	creator := &ShipwaveCli{RootPath: parent}
 	suite.Require().NoError(creator.NewApp("github.com/acme/shop", "shop", opts...))
 
-	return &ShipwaveCli{RootPath: creator.RootPath, plur: pluralize.NewClient(), Version: version}
+	return &ShipwaveCli{RootPath: creator.RootPath, plur: pluralize.NewClient(), Version: DevelVersion}
 }
 
 func (suite *shipwaveCliTestSuite) TestWithAuth() {

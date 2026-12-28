@@ -598,3 +598,11 @@ func (suite *e2eTestSuite) TestCommandsOutsideAProject() {
 		suite.NotContains(res.out, "panic", args)
 	}
 }
+
+func (suite *e2eTestSuite) TestVersion() {
+	res := suite.shipwaveCli(suite.workDir, "version")
+
+	suite.Require().Zero(res.code, res.out)
+	// built from the repository: Go stamps the version from its tags
+	suite.Regexp(`^shipwave v\d+\.\d+\.\d+\S*\n$`, res.out)
+}

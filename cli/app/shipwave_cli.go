@@ -15,8 +15,6 @@ import (
 	"golang.org/x/mod/module"
 )
 
-const version = "0.0.1"
-
 var (
 	ErrFailedToStartShipwaveCli = errors.New("failed to start Shipwave CLI application")
 	ErrConfigNotLoaded          = errors.New("failed to load the project configuration from the .env file of the current folder (run shipwave in the project's root folder)")
@@ -48,7 +46,7 @@ type ShipwaveCli struct {
 
 func NewShipwaveCli() *ShipwaveCli {
 	cli := ShipwaveCli{}
-	cli.Version = version
+	cli.Version = buildVersion()
 
 	cli.plur = pluralize.NewClient()
 

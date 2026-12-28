@@ -25,7 +25,7 @@ func newTestCli(t *testing.T, appName, dbType string) *ShipwaveCli {
 	t.Helper()
 	cli := &ShipwaveCli{
 		RootPath: t.TempDir(),
-		Version:  version,
+		Version:  DevelVersion,
 		config:   &projectConfig{AppName: appName, Database: database.Settings{Type: dbType}},
 		plur:     pluralize.NewClient(),
 	}

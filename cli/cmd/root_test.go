@@ -53,10 +53,13 @@ func (suite *rootCmdTestSuite) TestSubcommandsAreRegistered() {
 }
 
 func (suite *rootCmdTestSuite) TestVersion() {
-	_, err := suite.run("version")
+	suite.cli.Version = "v0.1.1"
+
+	out, err := suite.run("version")
 
 	suite.Require().NoError(err)
-	suite.Contains(suite.output.String(), "ShipwaveCli application version: "+suite.cli.Version)
+	suite.Equal("shipwave v0.1.1\n", out, "on the output of the command, for scripts")
+	suite.Empty(suite.output.String())
 }
 
 func (suite *rootCmdTestSuite) TestErrorsAreLeftToTheCaller() {
@@ -192,7 +195,7 @@ func (suite *rootCmdTestSuite) TestParentCommandsUsage() {
 }
 
 func (suite *rootCmdTestSuite) TestLongAndExample() {
-	withLong := []string{"new", "make consumer", "make entity", "make grpc-service", "migrate down", "migrate force"}
+	withLong := []string{"version", "new", "make consumer", "make entity", "make grpc-service", "migrate down", "migrate force"}
 	withoutExample := []string{"", "version", "make", "migrate"}
 
 	for path, c := range suite.commands() {

@@ -109,7 +109,12 @@ Make sure `~/go/bin` is in your `PATH`:
 
 ```bash
 shipwave version
+# shipwave v0.1.1
 ```
+
+`shipwave version` prints the tag the CLI was installed from. A CLI built from a clone
+prints a pseudo-version of its commit (such as `v0.1.2-0.20261228150000-7dd27668f04d`),
+and one run with `go run`, `devel`.
 
 ## Using the CLI
 
@@ -2917,7 +2922,7 @@ it.
 
 ## Status and known limitations
 
-The project is under active development (CLI `0.0.1`).
+The project is under active development: see `shipwave version` for the version you run.
 
 - Supported databases: PostgreSQL, MySQL and MariaDB (MariaDB uses the MySQL templates).
 - `make consumer` and `make grpc-service` do not edit the topology or the engine: they
