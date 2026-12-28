@@ -253,6 +253,8 @@ func (suite *e2eTestSuite) unformattedFiles(dir string) []string {
 
 func (suite *e2eTestSuite) TestBasicProject() {
 	suite.Contains(suite.newBasic.out, "Creating project 'shop'")
+	suite.Contains(suite.newBasic.out, "Project 'shop' created in ./shop\n", "the run ends saying what it created")
+	suite.Contains(suite.newBasic.out, "\nNext steps:\n  cd shop\n")
 	suite.assertProjectWorks(suite.basic)
 }
 

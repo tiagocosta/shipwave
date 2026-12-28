@@ -2,12 +2,16 @@ package newapp
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/suite"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/tiagocosta/shipwave/cli/app"
 	"github.com/tiagocosta/shipwave/cli/internal/testutil"
 )
@@ -82,7 +86,76 @@ func (suite *newAppCmdTestSuite) TestNewAppWithAuth() {
 	suite.ErrorIs(err, app.ErrAuthMigrations)
 	suite.FileExists(filepath.Join(suite.parent, "shop/internal/framework/http/handlers/auth.go"))
 	suite.FileExists(filepath.Join(suite.parent, "shop/internal/framework/mail/smtp_mailer.go"))
-	suite.Contains(suite.output.String(), "creating auth structure")
+	suite.Contains(suite.output.String(), "creating the auth structure and applying its migrations")
+	suite.NotContains(suite.output.String(), "Next steps", "a failed run does not say it is done")
+}
+
+func (suite *newAppCmdTestSuite) TestNewAppWithAuthOutput() {
+	suite.postgres()
+
+	suite.Require().NoError(suite.run("shop", "--with-auth", "--with-messaging"))
+
+	out := suite.output.String()
+	suite.Contains(out, "creating the auth structure and applying its migrations\ndone!\n")
+	suite.Contains(out, "  features  auth, messaging\n")
+	suite.NotContains(out, "shipwave migrate up", "--with-auth applied the outbox migration too")
+}
+
+// postgres starts a PostgreSQL container, until the test ends, and points the
+// project's database variables at it.
+func (suite *newAppCmdTestSuite) postgres() {
+	testcontainers.SkipIfProviderIsNotHealthy(suite.T())
+	ctx := context.Background()
+	container, err := postgres.Run(ctx, "postgres:16-alpine",
+		postgres.WithDatabase("shop"), postgres.WithUsername("shipwave"), postgres.WithPassword("shipwave"),
+		postgres.BasicWaitStrategies())
+	testcontainers.CleanupContainer(suite.T(), container)
+	suite.Require().NoError(err)
+	host, err := container.Host(ctx)
+	suite.Require().NoError(err)
+	port, err := container.MappedPort(ctx, "5432/tcp")
+	suite.Require().NoError(err)
+
+	// the environment wins over the generated .env
+	suite.T().Setenv("DATABASE_HOST", host)
+	suite.T().Setenv("DATABASE_PORT", port.Port())
+	suite.T().Setenv("DATABASE_USER", "shipwave")
+	suite.T().Setenv("DATABASE_PASS", "shipwave")
+	suite.T().Setenv("DATABASE_NAME", "shop")
+}
+
+func (suite *newAppCmdTestSuite) TestNewAppOutput() {
+	suite.Require().NoError(suite.run("github.com/acme/shop"))
+
+	// each step once, closed by its done!, then what was created and how to start it
+	suite.Equal(`Creating project 'shop'
+creating project structure
+done!
+loading project configurations
+done!
+resolving the dependencies (go mod tidy)
+done!
+
+Project 'shop' created in ./shop
+  module    github.com/acme/shop
+  router    std
+
+Next steps:
+  cd shop
+  docker compose up -d  # starts the database and Redis
+  go run ./cmd          # starts the app
+  make test             # runs the tests
+`, suite.output.String())
+}
+
+func (suite *newAppCmdTestSuite) TestNewAppOutputWithFlags() {
+	suite.Require().NoError(suite.run("shop", "--with-grpc", "--with-messaging", "--with-tracing", "--with-metrics", "--router", "CHI"))
+
+	out := suite.output.String()
+	suite.Contains(out, "  router    chi\n", "the router as the project uses it")
+	suite.Contains(out, "  features  gRPC, messaging, tracing, metrics\n")
+	suite.Contains(out, "# starts the database, Redis, RabbitMQ, Jaeger and Prometheus\n")
+	suite.Contains(out, "  shipwave migrate up", "the outbox migration is only created without --with-auth")
 }
 
 func (suite *newAppCmdTestSuite) TestNewAppReturnsGoCommandError() {
@@ -92,6 +165,9 @@ func (suite *newAppCmdTestSuite) TestNewAppReturnsGoCommandError() {
 
 	suite.Require().Error(err)
 	suite.Contains(err.Error(), "go mod tidy failed")
+	suite.Contains(suite.output.String(), "resolving the dependencies (go mod tidy)\n")
+	suite.NotContains(suite.output.String(), "Next steps", "a failed run does not say it is done")
+	suite.False(strings.HasSuffix(suite.output.String(), "done!\n"), "the failed step is not closed by done!")
 }
 
 func (suite *newAppCmdTestSuite) TestRequiresExactlyOneName() {

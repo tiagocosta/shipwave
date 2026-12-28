@@ -74,14 +74,8 @@ func (cli *ShipwaveCli) LoadConfig() error {
 	return nil
 }
 
+// loadDotEnv loads the project's .env: a step of LoadConfig, which prints the
+// progress and the error.
 func (cli *ShipwaveCli) loadDotEnv() error {
-	color.Yellow("loading env vars from .env file")
-	err := env.Load(filepath.Join(cli.RootPath, ".env"))
-	if err != nil {
-		color.Red("error: %v", err)
-		return err
-	}
-	color.Green("done!")
-
-	return nil
+	return env.Load(filepath.Join(cli.RootPath, ".env"))
 }

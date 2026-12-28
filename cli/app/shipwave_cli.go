@@ -216,9 +216,12 @@ func (cli *ShipwaveCli) NewApp(appFullName, appName string, opts ...NewAppOption
 		}
 	}
 
+	color.Yellow("resolving the dependencies (go mod tidy)")
+	// main prints the error
 	if err := cli.RunGoModTidy(); err != nil {
 		return err
 	}
+	color.Green("done!")
 
 	return nil
 }

@@ -106,7 +106,8 @@ func NewAppCmd(cli *app.ShipwaveCli) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := app.ParseRouter(router); err != nil {
+			routerName, err := app.ParseRouter(router)
+			if err != nil {
 				return err
 			}
 
@@ -134,11 +135,23 @@ func NewAppCmd(cli *app.ShipwaveCli) *cobra.Command {
 			}
 
 			if withAuth {
-				color.Yellow("-> creating auth structure...")
+				color.Yellow("creating the auth structure and applying its migrations")
 				if err := cli.WithAuth(); err != nil {
 					return err
 				}
+				color.Green("done!")
 			}
+
+			printSummary(color.Output, summary{
+				folder:    lastName,
+				module:    fullName,
+				router:    routerName,
+				auth:      withAuth,
+				grpc:      withGRPC,
+				messaging: withMessaging,
+				tracing:   withTracing,
+				metrics:   withMetrics,
+			})
 
 			return nil
 		},
