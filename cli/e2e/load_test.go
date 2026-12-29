@@ -149,7 +149,9 @@ func (suite *e2eTestSuite) loadAuth(dir string, env []string) {
 		}
 	}
 
-	// one user, ten wrong passwords: the limit per account answers the last 429
+	// one user, ten wrong passwords: the limit per account answers the last 429;
+	// what is checked is the count of each answer, not the latency, which the
+	// queue of bcrypt pushes past the 500 ms of P99_MS on a CI runner of 2 CPUs
 	scripts := suite.T().TempDir()
 	suite.Require().NoError(os.WriteFile(filepath.Join(scripts, "same.js"), []byte(`import http from 'k6/http';
 import exec from 'k6/execution';
@@ -165,7 +167,7 @@ export const handleSummary = summary(['login']);
 `), 0o644))
 	res = suite.execEnv(dir, env, "docker", "compose", "-p", project+"-load", "-f", "docker-compose.yml", "-f", "loadtest/compose.yaml",
 		"--profile", "app", "--profile", "load", "run", "--rm", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		"-e", "SCENARIO=same", "-e", "RATES=5", "-e", "STEP=3", "-v", scripts+":/t:ro", "-v", suite.T().TempDir()+":/results",
+		"-e", "SCENARIO=same", "-e", "RATES=5", "-e", "STEP=3", "-e", "P99_MS=10000", "-v", scripts+":/t:ro", "-v", suite.T().TempDir()+":/results",
 		"k6", "run", "--quiet", "/t/same.js")
 	suite.Require().Zero(res.code, "a 429 is no failure:\n%s", res.out)
 	row := regexp.MustCompile(`(?m)^\s+0\s+5\s+login\s+10\s+\S+\s+\S+\s+\S+\s+0\s+(\d+)\s+(\d+)\s+0\s+0$`).FindStringSubmatch(res.out)
