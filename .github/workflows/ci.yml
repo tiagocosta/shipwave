@@ -24,6 +24,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# The reaper of testcontainers (Ryuk) is one container for the packages tested
+# at the same time: it stops some seconds after nobody uses it, and a test that
+# starts right then fails ("unexpected container status removing"). It is not
+# needed here: the tests remove their containers, and the runner is discarded.
+env:
+  TESTCONTAINERS_RYUK_DISABLED: "true"
+
 jobs:
   test:
     runs-on: ubuntu-latest
