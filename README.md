@@ -40,19 +40,20 @@ service needs.
 | Area | What you get |
 |---|---|
 | **HTTP API** | `net/http`, chi or gin; request validation; consistent JSON errors; pagination; CORS; request ids |
+| **HTTP clients** | Clients for the APIs the service calls, configured per service: base URL, timeout, token, TLS, retries only of the requests safe to repeat, a circuit breaker, errors by category, and `make http-client` to add one |
 | **Authentication** (`--with-auth`) | Sign-up with e-mail activation, login with access and refresh tokens, sessions per device, password reset and change, account deletion |
 | **Authorization** | Roles, and an admin API to list, block and manage users, with an audit trail of the admin actions |
 | **gRPC** (`--with-grpc`) | A gRPC server with an authentication rule per service, mutual TLS, clients with deadlines, and `make grpc-service` to add a service |
 | **Messaging** (`--with-messaging`) | RabbitMQ with a transactional outbox and an idempotent inbox, retries, dead letter queues, quorum queues, and events between services |
-| **Resilience** | Rate limits per IP and per account, shared by every replica; a bounded password hasher that answers 503 instead of piling up; a circuit breaker on Redis; a broker connection that recovers on its own; graceful shutdown |
+| **Resilience** | Rate limits per IP and per account, shared by every replica; a bounded password hasher that answers 503 instead of piling up; circuit breakers on Redis and on the services called; a broker connection that recovers on its own; graceful shutdown |
 | **Data** | PostgreSQL, MySQL or MariaDB through GORM and `database/sql`; versioned migrations; transactions across repositories; a configurable connection pool |
-| **Observability** | Structured logs (`slog`) with request ids; OpenTelemetry tracing (`--with-tracing`) and metrics (`--with-metrics`) across HTTP, gRPC, the database, Redis and the messaging |
+| **Observability** | Structured logs (`slog`) with request ids; OpenTelemetry tracing (`--with-tracing`) and metrics (`--with-metrics`) across HTTP, the services called, gRPC, the database, Redis and the messaging |
 | **Delivery** | Distroless images for the app and its migrations, a GitHub Actions CI, and Kubernetes manifests with probes, a disruption budget and a migrations Job |
 | **Load testing** | `make load` with k6: smoke, login, authenticated reads and token refresh scenarios, plus your own |
 
 Generators keep it growing the same way: `shipwave make entity`, `make consumer`,
-`make grpc-service` and `make migration` add code that follows the same layout, with
-its tests.
+`make grpc-service`, `make http-client` and `make migration` add code that follows the
+same layout, with its tests.
 
 ## Proof, not promises
 

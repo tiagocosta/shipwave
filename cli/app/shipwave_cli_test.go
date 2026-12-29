@@ -109,6 +109,8 @@ func (suite *shipwaveCliTestSuite) TestNewApp() {
 		"internal/framework/engine/engine_test.go",
 		"internal/framework/config/config.go",
 		"internal/framework/config/config_test.go",
+		"internal/framework/config/http_clients.go",
+		"internal/framework/config/http_clients_test.go",
 		"internal/framework/server/http.go",
 		"internal/framework/server/http_test.go",
 	}, projectFiles(suite.T(), root))
@@ -274,6 +276,7 @@ func (suite *shipwaveCliTestSuite) TestNewAppWithTracing() {
 	suite.Contains(readFile(suite.T(), root, "cmd/main.go"), "tracex.SetGlobals(app.Tracing, app.Logger)")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/engine/engine.go"), "app.initTracing()")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/engine/engine.go"), "app.closeTracing()")
+	suite.Contains(readFile(suite.T(), root, "internal/framework/engine/engine.go"), "tracex.HTTPClient(app.Tracing, name)")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/config/config.go"), "readTracing(r)")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/server/http.go"), "tracex.HTTP(tracing)")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/http/routes/router.go"), "tracex.SetRoute")
@@ -402,6 +405,7 @@ func (suite *shipwaveCliTestSuite) TestNewAppWithMetrics() {
 	suite.Contains(engine, "app.closeMetrics()")
 	suite.Contains(engine, "metricx.DBPool(app.Metrics, cfg.Database.Settings.Name, db.Pool)")
 	suite.Contains(engine, "metricx.Redis(app.Redis, app.Metrics)")
+	suite.Contains(engine, "metricx.HTTPClient(app.Metrics, name)")
 	suite.NotContains(engine, "rateLimiter(", "no rate limit without the auth")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/config/config.go"), "readMetrics(r)")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/server/http.go"), "httpmw.RequestID(), metricx.HTTP(metrics), httpmw.Logger(log, cfg.LogRequests)")
@@ -430,6 +434,7 @@ func (suite *shipwaveCliTestSuite) TestNewAppWithMetricsMeasuresGRPCBeforeTheSpa
 	suite.Contains(readFile(suite.T(), root, "internal/framework/server/grpc.go"), "metricxgrpc.Server(metrics),\n\t\ttracex.GRPCServer(tracing),")
 	engine := readFile(suite.T(), root, "internal/framework/engine/engine.go")
 	suite.Contains(engine, "server.NewGRPC(app.Config.GRPC, app.Logger, app.Tracing, app.Metrics)")
+	suite.Contains(engine, "metricx.HTTPClient(app.Metrics, name)),\n\t\thttpclient.WithTransport(tracex.HTTPClient(app.Tracing, name)),")
 	suite.Contains(engine, "telemetry := []grpc.DialOption{metricxgrpc.Client(app.Metrics), tracex.GRPCClient(app.Tracing)}")
 	suite.Contains(readFile(suite.T(), root, "internal/framework/server/http.go"), "metricx.HTTP(metrics), tracex.HTTP(tracing),")
 	router := readFile(suite.T(), root, "internal/framework/http/routes/router.go")

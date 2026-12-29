@@ -1,0 +1,217 @@
+package config
+
+import (
+	"time"
+
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
+)
+
+func (suite *configTestSuite) Test_GivenNoHttpClients_WhenFromEnv_ThenThereAreNone() {
+	cfg := suite.fromEnv(nil)
+
+	suite.Empty(cfg.HTTPClients)
+	_, ok := cfg.HTTPClient("billing")
+	suite.False(ok)
+}
+
+func (suite *configTestSuite) Test_GivenAnHttpClientBaseURL_WhenFromEnv_ThenUsesTheDefaults() {
+	cfg := suite.fromEnv(map[string]string{
+		"HTTP_CLIENT_SERVICES":         "billing",
+		"HTTP_CLIENT_BILLING_BASE_URL": "https://billing.example.com/v1",
+	})
+
+	client, ok := cfg.HTTPClient("billing")
+	suite.Require().True(ok)
+	suite.Equal(HTTPClient{
+		Name:   "billing",
+		Prefix: "HTTP_CLIENT_BILLING_",
+		Settings: httpclient.Settings{
+			BaseURL:         "https://billing.example.com/v1",
+			Timeout:         10 * time.Second,
+			MaxResponseSize: 4 << 20,
+			RetryMax:        2,
+			BreakerFailures: 5,
+			BreakerCooldown: 30 * time.Second,
+		},
+	}, client)
+	_, err := httpclient.New(client.Settings)
+	suite.NoError(err, "the kit takes them")
+}
+
+// Each service reads only its own variables: nothing leaks to the other.
+func (suite *configTestSuite) Test_GivenTwoHttpClients_WhenFromEnv_ThenEachHasItsOwnSettings() {
+	cfg := suite.fromEnv(map[string]string{
+		"HTTP_CLIENT_SERVICES":                    " billing-api , crm ",
+		"HTTP_CLIENT_BILLING_API_BASE_URL":        "https://billing.example.com",
+		"HTTP_CLIENT_BILLING_API_TOKEN":           "s3cret",
+		"HTTP_CLIENT_BILLING_API_TIMEOUT":         "30s",
+		"HTTP_CLIENT_CRM_BASE_URL":                "https://crm.internal:8443/api",
+		"HTTP_CLIENT_CRM_TOKEN":                   "k3y",
+		"HTTP_CLIENT_CRM_AUTH_HEADER":             "X-API-Key",
+		"HTTP_CLIENT_CRM_TLS_CA_FILE":             "certs/internal-ca.crt",
+		"HTTP_CLIENT_CRM_TLS_CERT_FILE":           "certs/me.crt",
+		"HTTP_CLIENT_CRM_TLS_KEY_FILE":            "certs/me.key",
+		"HTTP_CLIENT_CRM_TIMEOUT":                 "0",
+		"HTTP_CLIENT_CRM_MAX_RESPONSE_MB":         "16",
+		"HTTP_CLIENT_CRM_RETRY_MAX":               "0",
+		"HTTP_CLIENT_CRM_BREAKER_FAILURES":        "0",
+		"HTTP_CLIENT_CRM_BREAKER_COOLDOWN":        "1m",
+	})
+
+	suite.Require().Len(cfg.HTTPClients, 2)
+	suite.Equal("billing-api", cfg.HTTPClients[0].Name, "in the order of HTTP_CLIENT_SERVICES")
+	suite.Equal(HTTPClient{
+		Name:   "billing-api",
+		Prefix: "HTTP_CLIENT_BILLING_API_",
+		Settings: httpclient.Settings{
+			BaseURL:         "https://billing.example.com",
+			Timeout:         30 * time.Second,
+			Token:           "s3cret",
+			MaxResponseSize: 4 << 20,
+			RetryMax:        2,
+			BreakerFailures: 5,
+			BreakerCooldown: 30 * time.Second,
+		},
+	}, cfg.HTTPClients[0])
+	suite.Equal(HTTPClient{
+		Name:   "crm",
+		Prefix: "HTTP_CLIENT_CRM_",
+		Settings: httpclient.Settings{
+			BaseURL:         "https://crm.internal:8443/api",
+			Timeout:         0,
+			Token:           "k3y",
+			AuthHeader:      "X-API-Key",
+			TLSCAFile:       "certs/internal-ca.crt",
+			TLSCertFile:     "certs/me.crt",
+			TLSKeyFile:      "certs/me.key",
+			MaxResponseSize: 16 << 20,
+			RetryMax:        0,
+			BreakerFailures: 0,
+			BreakerCooldown: time.Minute,
+		},
+	}, cfg.HTTPClients[1])
+}
+
+func (suite *configTestSuite) Test_GivenInvalidHttpClientSettings_WhenFromEnv_ThenFails() {
+	billing := func(vars map[string]string) map[string]string {
+		all := map[string]string{"HTTP_CLIENT_SERVICES": "billing", "HTTP_CLIENT_BILLING_BASE_URL": "https://b.example.com"}
+		for k, v := range vars {
+			all["HTTP_CLIENT_BILLING_"+k] = v
+		}
+		return all
+	}
+	cases := map[string]struct {
+		vars map[string]string
+		want string
+	}{
+		"missing base URL": {
+			map[string]string{"HTTP_CLIENT_SERVICES": "billing"},
+			`HTTP_CLIENT_BILLING_BASE_URL: required for the service "billing"`,
+		},
+		"base URL without a scheme": {
+			billing(map[string]string{"BASE_URL": "billing.example.com"}),
+			`HTTP_CLIENT_BILLING_BASE_URL: "billing.example.com", use an http:// or https:// URL with a host`,
+		},
+		"base URL without a host": {
+			billing(map[string]string{"BASE_URL": "https:///v1"}),
+			"use an http:// or https:// URL with a host",
+		},
+		"base URL with a user": {
+			billing(map[string]string{"BASE_URL": "https://me:pass@b.example.com"}),
+			"HTTP_CLIENT_BILLING_BASE_URL: has a user and password: put the credential in HTTP_CLIENT_BILLING_TOKEN",
+		},
+		"base URL with a query": {
+			billing(map[string]string{"BASE_URL": "https://b.example.com?key=1"}),
+			"must have no query or fragment",
+		},
+		"invalid name": {
+			map[string]string{"HTTP_CLIENT_SERVICES": "billing.api"},
+			`HTTP_CLIENT_SERVICES: invalid service name "billing.api": use letters, digits, - and _`,
+		},
+		"listed twice": {
+			map[string]string{"HTTP_CLIENT_SERVICES": "billing,billing", "HTTP_CLIENT_BILLING_BASE_URL": "https://b"},
+			`HTTP_CLIENT_SERVICES: service "billing" listed twice`,
+		},
+		"same variables": {
+			map[string]string{"HTTP_CLIENT_SERVICES": "billing-api,billing_api", "HTTP_CLIENT_BILLING_API_BASE_URL": "https://b"},
+			`HTTP_CLIENT_SERVICES: services "billing-api" and "billing_api" both use the variables HTTP_CLIENT_BILLING_API_*`,
+		},
+		"invalid duration": {
+			billing(map[string]string{"TIMEOUT": "10"}),
+			`HTTP_CLIENT_BILLING_TIMEOUT: invalid duration "10"`,
+		},
+		"negative timeout": {
+			billing(map[string]string{"TIMEOUT": "-1s"}),
+			"HTTP_CLIENT_BILLING_TIMEOUT: must not be negative, got -1s",
+		},
+		"zero response size": {
+			billing(map[string]string{"MAX_RESPONSE_MB": "0"}),
+			"HTTP_CLIENT_BILLING_MAX_RESPONSE_MB: must be positive, got 0",
+		},
+		"negative retries": {
+			billing(map[string]string{"RETRY_MAX": "-1"}),
+			"HTTP_CLIENT_BILLING_RETRY_MAX: must be 0 (off) to 10, got -1",
+		},
+		"too many retries": {
+			billing(map[string]string{"RETRY_MAX": "11"}),
+			"HTTP_CLIENT_BILLING_RETRY_MAX: must be 0 (off) to 10, got 11",
+		},
+		"negative breaker failures": {
+			billing(map[string]string{"BREAKER_FAILURES": "-1"}),
+			"HTTP_CLIENT_BILLING_BREAKER_FAILURES: must be 0 (off) or more, got -1",
+		},
+		"zero breaker cooldown": {
+			billing(map[string]string{"BREAKER_COOLDOWN": "0"}),
+			"HTTP_CLIENT_BILLING_BREAKER_COOLDOWN: must be positive, got 0s",
+		},
+		"auth header without a token": {
+			billing(map[string]string{"AUTH_HEADER": "X-API-Key"}),
+			"HTTP_CLIENT_BILLING_AUTH_HEADER requires HTTP_CLIENT_BILLING_TOKEN",
+		},
+		"certificate without key": {
+			billing(map[string]string{"TLS_CERT_FILE": "me.crt"}),
+			"HTTP_CLIENT_BILLING_TLS_CERT_FILE and HTTP_CLIENT_BILLING_TLS_KEY_FILE must be set together",
+		},
+		"CA over http": {
+			billing(map[string]string{"BASE_URL": "http://b.example.com", "TLS_CA_FILE": "ca.crt"}),
+			"HTTP_CLIENT_BILLING_TLS_CA_FILE, HTTP_CLIENT_BILLING_TLS_CERT_FILE and HTTP_CLIENT_BILLING_TLS_KEY_FILE require an https:// HTTP_CLIENT_BILLING_BASE_URL",
+		},
+		"typo in the service": {
+			map[string]string{
+				"HTTP_CLIENT_SERVICES":         "billing",
+				"HTTP_CLIENT_BILLING_BASE_URL": "https://b",
+				"HTTP_CLIENT_BILING_TOKEN":     "t",
+			},
+			"HTTP_CLIENT_BILING_TOKEN: unknown variable",
+		},
+		"typo in the setting": {
+			billing(map[string]string{"TLS_CA": "ca.crt"}),
+			"HTTP_CLIENT_BILLING_TLS_CA: unknown variable",
+		},
+		"service not listed": {
+			map[string]string{"HTTP_CLIENT_CRM_BASE_URL": "https://c"},
+			"HTTP_CLIENT_CRM_BASE_URL: unknown variable: no service in HTTP_CLIENT_SERVICES uses it",
+		},
+	}
+
+	for name, tc := range cases {
+		suite.Run(name, func() {
+			err := suite.fromEnvError(tc.vars)
+
+			suite.Contains(err.Error(), tc.want)
+		})
+	}
+}
+
+func (suite *configTestSuite) Test_GivenTwoInvalidHttpClients_WhenFromEnv_ThenReportsBoth() {
+	err := suite.fromEnvError(map[string]string{
+		"HTTP_CLIENT_SERVICES":                "billing,crm",
+		"HTTP_CLIENT_BILLING_BASE_URL":        "https://b",
+		"HTTP_CLIENT_BILLING_MAX_RESPONSE_MB": "0",
+		"HTTP_CLIENT_CRM_BASE_URL":            "https://c",
+		"HTTP_CLIENT_CRM_TIMEOUT":             "-1s",
+	})
+
+	suite.Contains(err.Error(), "HTTP_CLIENT_BILLING_MAX_RESPONSE_MB")
+	suite.Contains(err.Error(), "HTTP_CLIENT_CRM_TIMEOUT")
+}

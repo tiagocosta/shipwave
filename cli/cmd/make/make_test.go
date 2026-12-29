@@ -109,6 +109,56 @@ func (suite *makeCmdTestSuite) TestMakeGrpcService() {
 	suite.Contains(out, `"github.com/acme/shop/internal/framework/grpc/orderitemv1"`)
 }
 
+func (suite *makeCmdTestSuite) TestMakeHttpClient() {
+	suite.Require().NoError(suite.run("http-client", "PaymentGateway"))
+
+	suite.assertFile("internal/domain/payment_gateway_client.go")
+	suite.assertFile("internal/framework/clients/paymentgateway/client.go")
+	suite.assertFile("internal/framework/clients/paymentgateway/client_test.go")
+	suite.assertFile("internal/mocks/payment_gateway_client.go")
+	suite.Equal(`loading project configurations
+done!
+payment-gateway HTTP client created:
+	internal/domain/payment_gateway_client.go
+	internal/framework/clients/paymentgateway/client.go
+	internal/framework/clients/paymentgateway/client_test.go
+	internal/mocks/payment_gateway_client.go
+next steps:
+	1. write the calls of the service in internal/framework/clients/paymentgateway/client.go, and their port in internal/domain/payment_gateway_client.go
+	2. add the client to Clients (internal/framework/engine/engine.go):
+		PaymentGateway domain.PaymentGatewayClient
+	3. create it in initHttpClients:
+		paymentGatewayHTTP, err := app.httpClient("payment-gateway")
+		if err != nil {
+			return err
+		}
+		app.Clients.PaymentGateway = paymentgateway.NewClient(paymentGatewayHTTP)
+	   with the imports:
+		"github.com/acme/shop/internal/domain"
+		"github.com/acme/shop/internal/framework/clients/paymentgateway"
+	   and configure it in testConfig (internal/framework/engine/engine_test.go), before its return:
+		cfg.HTTPClients = append(cfg.HTTPClients, config.HTTPClient{Name: "payment-gateway", Settings: httpclient.Settings{BaseURL: "http://127.0.0.1:1"}})
+	4. configure the service in .env (on Kubernetes, in deploy/k8s/config.env, the token in secrets.env):
+		HTTP_CLIENT_SERVICES=payment-gateway
+		HTTP_CLIENT_PAYMENT_GATEWAY_BASE_URL=https://...
+		HTTP_CLIENT_PAYMENT_GATEWAY_TOKEN=
+	5. give app.Clients.PaymentGateway to the usecases that call it, and test them with mocks.PaymentGatewayClientMock
+	6. run: go mod tidy (the mock may need a dependency the project does not have yet)
+`, suite.output.String())
+}
+
+func (suite *makeCmdTestSuite) TestMakeHttpClientTwiceKeepsTheFiles() {
+	suite.Require().NoError(suite.run("http-client", "billing"))
+	adapter := filepath.Join(suite.root, "internal/framework/clients/billing/client.go")
+	suite.Require().NoError(os.WriteFile(adapter, []byte("package billing // mine\n"), 0o644))
+
+	suite.ErrorIs(suite.run("http-client", "billing"), templates.ErrFileExists)
+
+	mine, err := os.ReadFile(adapter)
+	suite.Require().NoError(err)
+	suite.Equal("package billing // mine\n", string(mine))
+}
+
 func (suite *makeCmdTestSuite) TestMakeGrpcServiceWithoutGRPC() {
 	suite.ErrorIs(suite.run("grpc-service", "billing"), app.ErrNoGRPC)
 
@@ -228,6 +278,7 @@ func (suite *makeCmdTestSuite) TestCommandsOutsideAProject() {
 		{"entity", "cars"},
 		{"migration", "create_cars_table"},
 		{"grpc-service", "billing"},
+		{"http-client", "billing"},
 		{"consumer", "audit", "--event", "users.activated"},
 	} {
 		suite.ErrorIs(suite.runIn(outside, args...), app.ErrConfigNotLoaded, args)
@@ -257,7 +308,7 @@ func (suite *makeCmdTestSuite) TestUnknownSubcommand() {
 }
 
 func (suite *makeCmdTestSuite) TestSubcommandsRequireExactlyOneName() {
-	for _, sub := range []string{"consumer", "entity", "grpc-service", "handler", "middleware", "migration"} {
+	for _, sub := range []string{"consumer", "entity", "grpc-service", "http-client", "handler", "middleware", "migration"} {
 		suite.Error(suite.run(sub), "%s without a name", sub)
 		suite.Error(suite.run(sub, "a", "b"), "%s with two names", sub)
 	}
@@ -269,5 +320,5 @@ func (suite *makeCmdTestSuite) TestSubcommandsAreRegistered() {
 		names = append(names, c.Name())
 	}
 
-	suite.ElementsMatch([]string{"consumer", "entity", "grpc-service", "handler", "middleware", "migration"}, names)
+	suite.ElementsMatch([]string{"consumer", "entity", "grpc-service", "http-client", "handler", "middleware", "migration"}, names)
 }

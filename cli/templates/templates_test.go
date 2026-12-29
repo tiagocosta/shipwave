@@ -27,11 +27,14 @@ func TestTemplatesTestSuite(t *testing.T) {
 func (suite *templatesTestSuite) SetupTest() {
 	suite.root = suite.T().TempDir()
 	suite.data = TemplateData{
-		AppName:     "github.com/example/myapp",
-		EntityName:  "car",
-		Full:        true,
-		GRPCPackage: "car",
-		Event:       "users.activated",
+		AppName:       "github.com/example/myapp",
+		EntityName:    "car",
+		Full:          true,
+		GRPCPackage:   "car",
+		ClientName:    "car",
+		ClientPackage: "car",
+		ClientCode:    "CAR",
+		Event:         "users.activated",
 	}
 }
 

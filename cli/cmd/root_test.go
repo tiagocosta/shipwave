@@ -128,6 +128,7 @@ func (suite *rootCmdTestSuite) TestUseAndShort() {
 		"make consumer":     {"consumer <name> --event <event> [--from <app>]", "Create a consumer of an event, for a use case"},
 		"make entity":       {"entity <name>", "Create an entity with its model, repositories, mocks, usecases and handlers"},
 		"make grpc-service": {"grpc-service <name>", "Create a gRPC service: its .proto and its server"},
+		"make http-client":  {"http-client <name>", "Create the client of an HTTP service: its port, adapter and mock"},
 		"make handler":      {"handler <name>", "Create a handler skeleton"},
 		"make middleware":   {"middleware <name>", "Create a middleware skeleton"},
 		"make migration":    {"migration <name>", "Create the up and down files of a new migration"},
@@ -195,7 +196,7 @@ func (suite *rootCmdTestSuite) TestParentCommandsUsage() {
 }
 
 func (suite *rootCmdTestSuite) TestLongAndExample() {
-	withLong := []string{"version", "new", "make consumer", "make entity", "make grpc-service", "migrate down", "migrate force"}
+	withLong := []string{"version", "new", "make consumer", "make entity", "make grpc-service", "make http-client", "migrate down", "migrate force"}
 	withoutExample := []string{"", "version", "make", "migrate"}
 
 	for path, c := range suite.commands() {

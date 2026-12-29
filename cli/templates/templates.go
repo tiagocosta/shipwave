@@ -53,6 +53,13 @@ type TemplateData struct {
 	// From is the app that publishes the events a consumer takes: empty for
 	// the events of this app.
 	From string
+	// ClientName is the name of an HTTP service in HTTP_CLIENT_SERVICES,
+	// such as order-item; ClientPackage the package of its adapter, such as
+	// orderitem; and ClientCode the name in its variables and error codes,
+	// such as ORDER_ITEM (shipwave make http-client).
+	ClientName    string
+	ClientPackage string
+	ClientCode    string
 	// Tracing adds the OpenTelemetry tracing (shipwave new --with-tracing).
 	Tracing bool
 	// Metrics adds the OpenTelemetry metrics (shipwave new --with-metrics).

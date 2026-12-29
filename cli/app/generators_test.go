@@ -67,9 +67,12 @@ func (suite *generatorsTestSuite) TestRootFiles() {
 		"REFRESH_TOKEN_TRANSPORT=cookie",
 		"COOKIE_SAMESITE=strict",
 		"HTTP_SERVER_CORS_ORIGINS=http://localhost:5173",
+		"HTTP_CLIENT_SERVICES=",
 	} {
 		suite.Contains(env, "\n"+line+"\n")
 	}
+	suite.Contains(env, "HTTP_SERVER_CORS_ORIGINS=http://localhost:5173\n\n# http clients", "the blocks keep their blank lines")
+	suite.Contains(env, "HTTP_CLIENT_SERVICES=\n\n# database config", "without gRPC, the database comes next")
 	for _, removed := range []string{"SESSION_TYPE", "COOKIE_LIFETIME"} {
 		suite.NotContains(env, removed)
 	}
@@ -324,7 +327,7 @@ func (suite *generatorsTestSuite) TestRootFilesWithGRPC() {
 	suite.Contains(env, "\nGRPC_SERVER_TLS_ENABLED=false\n")
 	suite.Contains(env, "\nGRPC_CLIENT_SERVICES=\n")
 	suite.Contains(env, "\n\n# database config", "the blocks keep their blank lines")
-	suite.Contains(env, "HTTP_SERVER_CORS_ORIGINS=http://localhost:5173\n\n# grpc server")
+	suite.Contains(env, "HTTP_CLIENT_SERVICES=\n\n# grpc server")
 
 	makefile := suite.read("Makefile")
 	suite.Contains(makefile, "\nMODULE=github.com/acme/shop\n")

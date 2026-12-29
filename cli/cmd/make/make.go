@@ -24,6 +24,7 @@ func NewMakeCmd(cli *app.ShipwaveCli) *cobra.Command {
 	cmd.AddCommand(NewEntityCmd(cli))
 	cmd.AddCommand(NewConsumerCmd(cli))
 	cmd.AddCommand(NewGrpcServiceCmd(cli))
+	cmd.AddCommand(NewHttpClientCmd(cli))
 	// cmd.AddCommand(NewSessionCmd(cli))
 
 	return cmd

@@ -1,0 +1,66 @@
+// Package {{ .ClientPackage }} is the adapter of the {{ .ClientName }} service: it implements
+// domain.{{ .EntityName }}Client by calling the service's HTTP API.
+package {{ .ClientPackage }}
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+
+	"{{ .AppName }}/internal/domain"
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
+)
+
+var _ domain.{{ .EntityName }}Client = (*Client)(nil)
+
+// Client calls the {{ .ClientName }} service with the client the engine makes for it
+// (app.httpClient("{{ .ClientName }}")), whose settings are the HTTP_CLIENT_{{ .ClientCode }}_*
+// variables: the base URL, the timeout, the token and the TLS.
+type Client struct {
+	http *httpclient.Client
+}
+
+// NewClient returns the adapter of the service, on its client.
+func NewClient(client *httpclient.Client) *Client {
+	return &Client{http: client}
+}
+
+// resource is the JSON of a resource of the service, as it names its fields.
+type resource struct {
+	ID string `json:"id"`
+}
+
+func (r resource) toDomain() domain.{{ .EntityName }}Resource {
+	return domain.{{ .EntityName }}Resource{ID: r.ID}
+}
+
+// Get is the example call: GET /resources/{id} under the base URL. Replace
+// it with the service's own calls, each turning its errors with
+// serviceError.
+func (c *Client) Get(ctx context.Context, id string) (domain.{{ .EntityName }}Resource, error) {
+	var res resource
+	err := c.http.Do(ctx, http.MethodGet, "/resources/"+url.PathEscape(id), nil, &res)
+	switch {
+	case err == nil:
+		return res.toDomain(), nil
+	case httpclient.StatusCode(err) == http.StatusNotFound:
+		return domain.{{ .EntityName }}Resource{}, domain.Err{{ .EntityName }}ResourceNotFound
+	default:
+		return domain.{{ .EntityName }}Resource{}, serviceError(err)
+	}
+}
+
+// serviceError turns an error of the service into one of the app. The
+// service down, slow or busy (httpclient.ErrUnavailable) is
+// domain.ErrServiceUnavailable: the app's clients get a 503 they may retry,
+// and the log has the cause. Any other error, such as a 4xx the service
+// answers to a request the app made wrong, is a failure of the app: a 500,
+// with no detail to its clients, logged with the cause.
+func serviceError(err error) error {
+	if errors.Is(err, httpclient.ErrUnavailable) {
+		return fmt.Errorf("{{ .ClientName }}: %w: %w", domain.ErrServiceUnavailable, err)
+	}
+	return fmt.Errorf("{{ .ClientName }}: %w", err)
+}

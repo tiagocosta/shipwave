@@ -8,9 +8,7 @@ import (
 	{{- if or .Full .Messaging }}
 	"errors"
 	{{- end }}
-	{{- if .GRPC }}
 	"fmt"
-	{{- end }}
 	"log/slog"
 	"os"
 	{{- if or .GRPC .Messaging }}
@@ -64,6 +62,7 @@ import (
 	{{- if .GRPC }}
 	"github.com/tiagocosta/shipwave/pkg/grpcx"
 	{{- end }}
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
 	{{- if and .GRPC .Metrics }}
 	"github.com/tiagocosta/shipwave/pkg/metricx/metricxgrpc"
 	{{- end }}
@@ -143,15 +142,19 @@ type TokenServices struct {
 	TokenCleanup *auth.TokenCleanupWorker
 }
 {{ end }}
-{{- if .GRPC }}
-// Clients are the clients of the gRPC services the app calls, created by
-// initGrpcClients. Add a field for each one, with the type protoc generated
-// for it:
+
+// Clients are the clients of the services the app calls, created by
+// initHttpClients{{ if .GRPC }} and initGrpcClients{{ end }}. Add a field for each one: for an HTTP
+// service, the port of the domain its adapter implements{{ if .GRPC }}; for a gRPC one,
+// the type protoc generated for it{{ end }}:
 //
-//	Billing billingpb.BillingServiceClient
+//	Billing domain.BillingClient
+{{- if .GRPC }}
+//	Payments paymentspb.PaymentServiceClient
+{{- end }}
 type Clients struct {
 }
-{{ end }}
+
 
 type App struct {
 	Config *config.Config
@@ -213,9 +216,14 @@ type App struct {
 	{{- if .GRPC }}
 	// GRPC is the gRPC server; nil when GRPC_SERVER_PORT is empty.
 	GRPC *server.GRPC
-	// Clients are the clients of the gRPC services the app calls
-	// (GRPC_CLIENT_SERVICES).
+	{{- end }}
+	// Clients are the clients of the services the app calls
+	// (HTTP_CLIENT_SERVICES{{ if .GRPC }}, GRPC_CLIENT_SERVICES{{ end }}).
 	Clients Clients
+	// httpClients are the HTTP clients of the Clients, whose connections
+	// Close closes.
+	httpClients []*httpclient.Client
+	{{- if .GRPC }}
 	// grpcConns are the connections of the Clients, closed by Close.
 	grpcConns []*grpc.ClientConn
 	{{- end }}
@@ -444,11 +452,16 @@ func (app *App) openConnections() error {
 			cfg.Smtp.FromName, cfg.Smtp.FromEmail, cfg.Smtp.Port, mailer.WithTimeout(cfg.Smtp.Timeout))
 	}
 
+
 	{{- if .GRPC }}
 
+	if err := app.initHttpClients(); err != nil {
+		return err
+	}
 	return app.initGrpcClients()
 	{{- else }}
-	return nil
+
+	return app.initHttpClients()
 	{{- end }}
 }
 
@@ -890,6 +903,67 @@ func (app *App) dialGrpc(name string, opts ...grpc.DialOption) (*grpc.ClientConn
 }
 {{- end }}
 
+// initHttpClients creates the Clients of the HTTP services the app calls.
+// Create the adapter of each one on the client httpClient makes for it:
+//
+//	client, err := app.httpClient("billing")
+//	if err != nil {
+//		return err
+//	}
+//	app.Clients.Billing = billing.NewClient(client)
+func (app *App) initHttpClients() error {
+	return nil
+}
+
+// httpClient makes the client of the HTTP service called name in
+// HTTP_CLIENT_SERVICES, with its HTTP_CLIENT_<NAME>_* settings; Close
+// closes its connections. Its requests go under the base URL of the
+// service, with its token and the request id of their ctx; the ones safe to
+// repeat are retried, and the circuit opens after failures in a row, which
+// is logged.{{ if .Tracing }} Each attempt is a span, a child of the span of its ctx, and sends
+// the trace to the service (tracex.HTTPClient).{{ end }}{{ if .Metrics }} Each attempt is measured
+// (metricx.HTTPClient).{{ end }} Its errors tell an unavailable service
+// (httpclient.ErrUnavailable) from a refused request (httpclient.StatusCode).
+// The options add to the settings, such as a transport that signs each
+// request:
+//
+//	client, err := app.httpClient("billing", httpclient.WithTransport(sign))
+func (app *App) httpClient(name string, opts ...httpclient.Option) (*httpclient.Client, error) {
+	settings, ok := app.Config.HTTPClient(name)
+	if !ok {
+		return nil, fmt.Errorf("http client %q is not configured: add it to %s, with its %sBASE_URL",
+			name, config.HTTPClientServicesVar, config.HTTPClientEnvPrefix(name))
+	}
+	// the open circuit is logged once, not at each request it fails
+	logBreaker := httpclient.OnBreakerChange(func(open bool) {
+		if open {
+			app.Logger.Warn("http client circuit opened: the service failed, its requests fail at once",
+				slog.String("service", name), slog.Duration("retry_in", settings.Settings.BreakerCooldown))
+			return
+		}
+		app.Logger.Info("http client circuit closed: the service is back", slog.String("service", name))
+	})
+	{{- if or .Tracing .Metrics }}
+	base := []httpclient.Option{
+		logBreaker,
+		{{- if .Metrics }}
+		httpclient.WithTransport(metricx.HTTPClient(app.Metrics, name)),
+		{{- end }}
+		{{- if .Tracing }}
+		httpclient.WithTransport(tracex.HTTPClient(app.Tracing, name)),
+		{{- end }}
+	}
+	client, err := httpclient.New(settings.Settings, append(base, opts...)...)
+	{{- else }}
+	client, err := httpclient.New(settings.Settings, append([]httpclient.Option{logBreaker}, opts...)...)
+	{{- end }}
+	if err != nil {
+		return nil, fmt.Errorf("http client %q: %w", name, err)
+	}
+	app.httpClients = append(app.httpClients, client)
+	return client, nil
+}
+
 
 // Drain takes the app out of the load balancer before it stops, on the
 // shutdown signal: the readiness (/readyz) answers 503{{ if .GRPC }} and the gRPC health
@@ -992,6 +1066,10 @@ func (app *App) Close() {
 	// the last requests, and still reads the pools{{ if .Messaging }} and the outbox{{ end }}
 	app.closeMetrics()
 	{{- end }}
+	for _, client := range app.httpClients {
+		client.CloseIdleConnections()
+	}
+	app.httpClients = nil
 	{{- if .GRPC }}
 	if len(app.grpcConns) > 0 {
 		failed := false

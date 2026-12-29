@@ -1,0 +1,24 @@
+package domain
+
+import "context"
+
+// {{ .EntityName }}Client is the {{ .ClientName }} service, as the usecases see it: they
+// depend on this port, not on HTTP. Its adapter, in
+// internal/framework/clients/{{ .ClientPackage }}, calls the service's API; the tests of the
+// usecases use mocks.{{ .EntityName }}ClientMock.
+type {{ .EntityName }}Client interface {
+	// Get returns the resource id of the service, or
+	// Err{{ .EntityName }}ResourceNotFound. Replace it with the service's own calls.
+	Get(ctx context.Context, id string) ({{ .EntityName }}Resource, error)
+}
+
+// {{ .EntityName }}Resource is what the app needs of an answer of the {{ .ClientName }}
+// service: the adapter turns the service's JSON into it, so the usecases do
+// not depend on how the service names its fields.
+type {{ .EntityName }}Resource struct {
+	ID string
+}
+
+// Err{{ .EntityName }}ResourceNotFound is the error of Get for an id the service does not
+// have (HTTP 404, gRPC NotFound to the app's own clients).
+var Err{{ .EntityName }}ResourceNotFound = NewError(ErrNotFound, "{{ .ClientCode }}_RESOURCE_NOT_FOUND", "{{ .ClientName }} resource not found")

@@ -137,6 +137,8 @@ func (suite *generatorsTestSuite) k8sManifests() map[string]string {
 		suite.Contains(secrets, name, "a password, in the Secret")
 		suite.Empty(secrets[name], "no password in git")
 	}
+	suite.Contains(suite.read("deploy/k8s/secrets.env.example"), "\n# HTTP_CLIENT_BILLING_TOKEN=\n", "the tokens of the HTTP clients, in the Secret")
+	suite.Contains(suite.read("deploy/k8s/config.env"), "their _TOKEN in secrets.env\nHTTP_CLIENT_SERVICES=\n")
 
 	// production
 	suite.Equal("false", config["DEBUG_MODE"])

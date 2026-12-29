@@ -416,6 +416,106 @@ func (suite *e2eTestSuite) makeGrpcService(dir string) {
 	}
 }
 
+// TestMakeHttpClient creates an HTTP client, wires it in the engine with
+// the lines the command prints, and builds, vets, tests and gofmt-checks the
+// project: the adapter's test runs against its own test server.
+func (suite *e2eTestSuite) TestMakeHttpClient() {
+	for _, dir := range []string{suite.basic, suite.auth} {
+		suite.Run(filepath.Base(dir), func() { suite.makeHttpClient(dir) })
+	}
+}
+
+func (suite *e2eTestSuite) makeHttpClient(dir string) {
+	enginePath := filepath.Join(dir, "internal/framework/engine/engine.go")
+	engine, err := os.ReadFile(enginePath)
+	suite.Require().NoError(err)
+	engineTestPath := filepath.Join(dir, "internal/framework/engine/engine_test.go")
+	engineTest, err := os.ReadFile(engineTestPath)
+	suite.Require().NoError(err)
+	goMod, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	suite.Require().NoError(err)
+	goSum, err := os.ReadFile(filepath.Join(dir, "go.sum"))
+	suite.Require().NoError(err)
+	defer func() {
+		suite.NoError(os.WriteFile(enginePath, engine, 0o644))
+		suite.NoError(os.WriteFile(engineTestPath, engineTest, 0o644))
+		suite.NoError(os.WriteFile(filepath.Join(dir, "go.mod"), goMod, 0o644))
+		suite.NoError(os.WriteFile(filepath.Join(dir, "go.sum"), goSum, 0o644))
+		for _, rel := range []string{
+			"internal/domain/payment_gateway_client.go",
+			"internal/framework/clients",
+			"internal/mocks/payment_gateway_client.go",
+		} {
+			suite.NoError(os.RemoveAll(filepath.Join(dir, rel)))
+		}
+	}()
+
+	res := suite.shipwaveCli(dir, "make", "http-client", "PaymentGateway")
+	suite.Require().Zero(res.code, res.out)
+	field := printedLines(res.out, "add the client to Clients")
+	init := printedLines(res.out, "create it in initHttpClients")
+	imports := printedLines(res.out, "with the imports:")
+	testConfig := printedLines(res.out, "configure it in testConfig")
+	suite.Require().Len(field, 1, res.out)
+	suite.Require().Len(init, 5, res.out)
+	suite.Require().NotEmpty(imports, res.out)
+	suite.Require().Len(testConfig, 1, res.out)
+
+	patched := strings.Replace(string(engine), "import (\n", "import (\n\t"+strings.Join(imports, "\n\t")+"\n", 1)
+	patched = strings.Replace(patched, "type Clients struct {\n", "type Clients struct {\n\t"+field[0]+"\n", 1)
+	patched = strings.Replace(patched, "func (app *App) initHttpClients() error {\n",
+		"func (app *App) initHttpClients() error {\n\t"+strings.Join(init, "\n\t")+"\n", 1)
+	suite.Require().NotEqual(string(engine), patched)
+	suite.Require().NoError(os.WriteFile(enginePath, []byte(patched), 0o644))
+	patchedTest := strings.Replace(string(engineTest), "\treturn cfg\n}\n", "\t"+testConfig[0]+"\n\treturn cfg\n}\n", 1)
+	suite.Require().NotEqual(string(engineTest), patchedTest)
+	suite.Require().NoError(os.WriteFile(engineTestPath, []byte(patchedTest), 0o644))
+
+	// the imports go in order, as an editor puts them: the printed lines
+	// themselves are already formatted
+	res = suite.exec(dir, "gofmt", "-w", enginePath, engineTestPath)
+	suite.Require().Zero(res.code, res.out)
+	formatted, err := os.ReadFile(enginePath)
+	suite.Require().NoError(err)
+	suite.Contains(string(formatted), "\t"+field[0]+"\n")
+	suite.Contains(string(formatted), "\t"+strings.Join(init, "\n\t")+"\n")
+	formatted, err = os.ReadFile(engineTestPath)
+	suite.Require().NoError(err)
+	suite.Contains(string(formatted), "\t"+testConfig[0]+"\n")
+
+	res = suite.goTool(dir, "mod", "tidy")
+	suite.Require().Zero(res.code, res.out)
+
+	for _, args := range [][]string{
+		{"build", "./..."},
+		{"vet", "./..."},
+		{"test", "-count=1", "./internal/framework/..."},
+	} {
+		res := suite.goTool(dir, args...)
+		suite.Zero(res.code, "go %s:\n%s", strings.Join(args, " "), res.out)
+	}
+	suite.Empty(suite.unformattedFiles(dir), "the client and the lines printed must be gofmt-formatted")
+}
+
+// printedLines reads, from the output of a make command, the lines printed
+// under the step whose line contains header, without the indent of the
+// output: the code, as it goes in the file, one tab per level.
+func printedLines(out, header string) []string {
+	var lines []string
+	in := false
+	for line := range strings.SplitSeq(out, "\n") {
+		switch {
+		case strings.Contains(line, header):
+			in = true
+		case in && strings.HasPrefix(line, "\t\t"):
+			lines = append(lines, strings.TrimPrefix(line, "\t\t"))
+		default:
+			in = false
+		}
+	}
+	return lines
+}
+
 // nextSteps reads, from the output of "make grpc-service", the lines that
 // register the service and the imports they need.
 func nextSteps(out string) (register, imports []string) {
@@ -459,6 +559,36 @@ func (suite *e2eTestSuite) TestDotEnvGrpcClientExampleLoadsInTheApp() {
 	suite.Require().NoError(os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644))
 
 	res := suite.goTool(suite.grpcBasic, "test", "-count=1", "-v",
+		"-run", "TestConfigTestSuite/Test_GivenTheProjectEnvFile_WhenFromEnv_ThenItLoads", "./internal/framework/config")
+
+	suite.Zero(res.code, res.out)
+	suite.Contains(res.out, "--- PASS: TestConfigTestSuite/Test_GivenTheProjectEnvFile_WhenFromEnv_ThenItLoads", "the test must run, not be skipped")
+}
+
+// The commented example of an HTTP client in the generated .env must be
+// valid: uncommented, the app's config test loads it. Every project has it.
+func (suite *e2eTestSuite) TestDotEnvHttpClientExampleLoadsInTheApp() {
+	path := filepath.Join(suite.basic, ".env")
+	original, err := os.ReadFile(path)
+	suite.Require().NoError(err)
+	defer func() { suite.Require().NoError(os.WriteFile(path, original, 0o644)) }()
+
+	var lines []string
+	examples := 0
+	for line := range strings.SplitSeq(string(original), "\n") {
+		if example, ok := strings.CutPrefix(line, "# HTTP_CLIENT_BILLING_"); ok {
+			line = "HTTP_CLIENT_BILLING_" + example
+			examples++
+		}
+		if line == "HTTP_CLIENT_SERVICES=" {
+			line = "HTTP_CLIENT_SERVICES=billing"
+		}
+		lines = append(lines, line)
+	}
+	suite.Require().Equal(11, examples, "every setting of a service is in the example")
+	suite.Require().NoError(os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644))
+
+	res := suite.goTool(suite.basic, "test", "-count=1", "-v",
 		"-run", "TestConfigTestSuite/Test_GivenTheProjectEnvFile_WhenFromEnv_ThenItLoads", "./internal/framework/config")
 
 	suite.Zero(res.code, res.out)

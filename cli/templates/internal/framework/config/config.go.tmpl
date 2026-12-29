@@ -162,6 +162,9 @@ type Config struct {
 	Log           Log
 
 	HTTP HTTP
+	// HTTPClients are the HTTP services the app calls, in the order of
+	// HTTP_CLIENT_SERVICES.
+	HTTPClients []HTTPClient
 	{{- if .GRPC }}
 	GRPC GRPC
 	// GRPCClients are the gRPC services the app calls, in the order of
@@ -487,7 +490,8 @@ func FromEnv() (*Config, error) {
 		ShutdownDelay:   r.Duration("APP_SHUTDOWN_DELAY", 0),
 		Log:             readLog(r),
 
-		HTTP: readHTTP(r),
+		HTTP:        readHTTP(r),
+		HTTPClients: readHTTPClients(r),
 		{{- if .GRPC }}
 		GRPC:        readGRPC(r),
 		GRPCClients: readGRPCClients(r),

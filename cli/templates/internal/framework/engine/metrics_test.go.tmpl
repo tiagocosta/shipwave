@@ -37,6 +37,7 @@ import (
 	{{- if .GRPC }}
 	"github.com/tiagocosta/shipwave/pkg/grpcx"
 	{{- end }}
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
 	"github.com/tiagocosta/shipwave/pkg/logtest"
 	"github.com/tiagocosta/shipwave/pkg/metricx"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -286,6 +287,33 @@ func (suite *metricsTestSuite) Test_GivenRedisDown_WhenUsed_ThenItsCommandsAndIt
 	}
 	suite.Equal(map[any]int64{"auth": 2, "login": 1, "emails": 1}, failed, "by IP, by account and by address")
 	{{- end }}
+}
+
+// The requests of the app's HTTP clients are measured by service, never by
+// path.
+func (suite *metricsTestSuite) Test_GivenAnHttpClientCall_WhenSent_ThenItIsMeasuredByService() {
+	endpoint, url := suite.endpoint()
+	billing := httptest.NewServer(http.NotFoundHandler())
+	defer billing.Close()
+	app := suite.app(metricx.Settings{Endpoint: url, ServiceName: "shop"}, func(cfg *config.Config) {
+		cfg.HTTPClients = []config.HTTPClient{ {Name: "billing", Settings: httpclient.Settings{BaseURL: billing.URL}}}
+	})
+	client, err := app.httpClient("billing")
+	suite.Require().NoError(err)
+
+	suite.Equal(http.StatusNotFound, httpclient.StatusCode(client.Do(context.Background(), http.MethodGet, "/invoices/7", nil, nil)))
+	app.Close()
+
+	duration, _ := endpoint.metric(metricx.HTTPClientDuration)
+	suite.Require().NotNil(duration)
+	points := duration.GetHistogram().GetDataPoints()
+	suite.Require().Len(points, 1)
+	suite.Equal(map[string]any{
+		"service.peer.name":         "billing",
+		"http.request.method":       "GET",
+		"http.response.status_code": int64(http.StatusNotFound),
+		"error.type":                "404",
+	}, attrsOf(points[0].GetAttributes()))
 }
 
 func (suite *metricsTestSuite) Test_GivenAnInvalidEndpoint_WhenOpenConnections_ThenFails() {

@@ -1,0 +1,177 @@
+package config
+
+import (
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tiagocosta/shipwave/pkg/env"
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
+)
+
+// HTTPClientServicesVar lists the names of the HTTP services the app calls.
+const HTTPClientServicesVar = "HTTP_CLIENT_SERVICES"
+
+// Defaults of the settings of each HTTP service the app calls.
+const (
+	DefaultHTTPClientTimeout         = 10 * time.Second
+	DefaultHTTPClientMaxResponseSize = 4 // MB
+	DefaultHTTPClientRetryMax        = 2
+	DefaultHTTPClientBreakerFailures = 5
+	DefaultHTTPClientBreakerCooldown = 30 * time.Second
+)
+
+const httpClientPrefix = "HTTP_CLIENT_"
+
+// httpClientSuffixes are the settings of each service, read from
+// HTTP_CLIENT_<NAME>_<SUFFIX>.
+var httpClientSuffixes = []string{
+	"BASE_URL", "TIMEOUT", "TOKEN", "AUTH_HEADER", "TLS_CA_FILE", "TLS_CERT_FILE", "TLS_KEY_FILE", "MAX_RESPONSE_MB",
+	"RETRY_MAX", "BREAKER_FAILURES", "BREAKER_COOLDOWN",
+}
+
+var httpServiceNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// HTTPClient is how the app calls one HTTP service, read from the
+// HTTP_CLIENT_<NAME>_* variables. Each service has its own settings: it
+// usually belongs to someone else, with its own URL, token and limits.
+type HTTPClient struct {
+	// Name is the name in HTTP_CLIENT_SERVICES.
+	Name string
+	// Prefix is the start of the service's variables, e.g.
+	// HTTP_CLIENT_BILLING_API_.
+	Prefix string
+	// Settings are the settings of the client, for httpclient.New.
+	Settings httpclient.Settings
+}
+
+// HTTPClient returns the settings of the service called name in
+// HTTP_CLIENT_SERVICES.
+func (c *Config) HTTPClient(name string) (HTTPClient, bool) {
+	for _, client := range c.HTTPClients {
+		if client.Name == name {
+			return client, true
+		}
+	}
+	return HTTPClient{}, false
+}
+
+// HTTPClientEnvPrefix returns the start of the variables of the service
+// called name: HTTP_CLIENT_ and the name in upper case, with "-" as "_".
+func HTTPClientEnvPrefix(name string) string {
+	return httpClientPrefix + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_"
+}
+
+func readHTTPClients(r *env.Reader) []HTTPClient {
+	var clients []HTTPClient
+	prefixes := map[string]string{} // prefix -> name
+
+	for _, name := range r.List(HTTPClientServicesVar) {
+		if !httpServiceNamePattern.MatchString(name) {
+			r.Fail("%s: invalid service name %q: use letters, digits, - and _", HTTPClientServicesVar, name)
+			continue
+		}
+		prefix := HTTPClientEnvPrefix(name)
+		if other, taken := prefixes[prefix]; taken {
+			if other == name {
+				r.Fail("%s: service %q listed twice", HTTPClientServicesVar, name)
+			} else {
+				r.Fail("%s: services %q and %q both use the variables %s*", HTTPClientServicesVar, other, name, prefix)
+			}
+			continue
+		}
+		prefixes[prefix] = name
+		clients = append(clients, readHTTPClient(r, name, prefix))
+	}
+
+	checkHTTPClientVars(r, prefixes)
+	return clients
+}
+
+func readHTTPClient(r *env.Reader, name, prefix string) HTTPClient {
+	v := func(suffix string) string { return prefix + suffix }
+	maxResponseMB := env.Int(r, v("MAX_RESPONSE_MB"), DefaultHTTPClientMaxResponseSize)
+	s := httpclient.Settings{
+		BaseURL:         env.Get(v("BASE_URL")),
+		Timeout:         r.Duration(v("TIMEOUT"), DefaultHTTPClientTimeout),
+		Token:           env.Get(v("TOKEN")),
+		AuthHeader:      env.Get(v("AUTH_HEADER")),
+		TLSCAFile:       env.Get(v("TLS_CA_FILE")),
+		TLSCertFile:     env.Get(v("TLS_CERT_FILE")),
+		TLSKeyFile:      env.Get(v("TLS_KEY_FILE")),
+		MaxResponseSize: int64(maxResponseMB) << 20,
+		RetryMax:        env.Int(r, v("RETRY_MAX"), DefaultHTTPClientRetryMax),
+		BreakerFailures: env.Int(r, v("BREAKER_FAILURES"), DefaultHTTPClientBreakerFailures),
+		BreakerCooldown: r.Duration(v("BREAKER_COOLDOWN"), DefaultHTTPClientBreakerCooldown),
+	}
+
+	if s.BaseURL == "" {
+		r.Fail("%s: required for the service %q", v("BASE_URL"), name)
+	} else if u, err := url.Parse(s.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		r.Fail("%s: %q, use an http:// or https:// URL with a host", v("BASE_URL"), s.BaseURL)
+	} else {
+		if u.User != nil {
+			r.Fail("%s: has a user and password: put the credential in %s", v("BASE_URL"), v("TOKEN"))
+		}
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			r.Fail("%s: %q, must have no query or fragment", v("BASE_URL"), s.BaseURL)
+		}
+		if u.Scheme != "https" && (s.TLSCAFile != "" || s.TLSCertFile != "" || s.TLSKeyFile != "") {
+			r.Fail("%s, %s and %s require an https:// %s", v("TLS_CA_FILE"), v("TLS_CERT_FILE"), v("TLS_KEY_FILE"), v("BASE_URL"))
+		}
+	}
+	if (s.TLSCertFile == "") != (s.TLSKeyFile == "") {
+		r.Fail("%s and %s must be set together", v("TLS_CERT_FILE"), v("TLS_KEY_FILE"))
+	}
+	if s.AuthHeader != "" && s.Token == "" {
+		r.Fail("%s requires %s", v("AUTH_HEADER"), v("TOKEN"))
+	}
+	if s.Timeout < 0 {
+		r.Fail("%s: must not be negative, got %s", v("TIMEOUT"), s.Timeout)
+	}
+	if maxResponseMB <= 0 {
+		r.Fail("%s: must be positive, got %d", v("MAX_RESPONSE_MB"), maxResponseMB)
+	}
+	if s.RetryMax < 0 || s.RetryMax > httpclient.MaxRetries {
+		r.Fail("%s: must be 0 (off) to %d, got %d", v("RETRY_MAX"), httpclient.MaxRetries, s.RetryMax)
+	}
+	if s.BreakerFailures < 0 {
+		r.Fail("%s: must be 0 (off) or more, got %d", v("BREAKER_FAILURES"), s.BreakerFailures)
+	}
+	if s.BreakerCooldown <= 0 {
+		r.Fail("%s: must be positive, got %s", v("BREAKER_COOLDOWN"), s.BreakerCooldown)
+	}
+
+	return HTTPClient{Name: name, Prefix: prefix, Settings: s}
+}
+
+// checkHTTPClientVars reports the HTTP_CLIENT_* variables that belong to no
+// listed service, such as a typo (HTTP_CLIENT_BILING_TOKEN) or a service
+// left out of HTTP_CLIENT_SERVICES: ignoring them would call the service
+// without the token or the CA they set, without notice.
+func checkHTTPClientVars(r *env.Reader, prefixes map[string]string) {
+	var unknown []string
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, httpClientPrefix) && key != HTTPClientServicesVar && !isHTTPClientVar(key, prefixes) {
+			unknown = append(unknown, key)
+		}
+	}
+
+	slices.Sort(unknown)
+	for _, key := range unknown {
+		r.Fail("%s: unknown variable: no service in %s uses it (check the name, and that the service is listed)", key, HTTPClientServicesVar)
+	}
+}
+
+func isHTTPClientVar(key string, prefixes map[string]string) bool {
+	for prefix := range prefixes {
+		if suffix, ok := strings.CutPrefix(key, prefix); ok && slices.Contains(httpClientSuffixes, suffix) {
+			return true
+		}
+	}
+	return false
+}

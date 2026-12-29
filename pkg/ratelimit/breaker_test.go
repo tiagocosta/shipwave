@@ -261,12 +261,24 @@ func (suite *breakerTestSuite) Test_GivenNoSettings_WhenNewBreaker_ThenTheDefaul
 		failures int
 		cooldown time.Duration
 	}{{0, 0}, {-1, -time.Second}} {
-		b := NewBreaker(suite.next, tc.failures, tc.cooldown)
+		now := time.Now()
+		next := &fakeLimiter{err: errors.New("redis down")}
+		b := NewBreaker(next, tc.failures, tc.cooldown, WithBreakerClock(func() time.Time { return now }))
 
-		suite.Equal(DefaultBreakerFailures, b.failures)
-		suite.Equal(DefaultBreakerCooldown, b.cooldown)
-		suite.NotNil(b.now)
-		suite.NotNil(b.onChange)
+		for range DefaultBreakerFailures - 1 {
+			_, _ = b.Allow(suite.ctx, "k", Limit{Requests: 1, Period: time.Minute})
+		}
+		suite.False(b.Open(), "below the default failures")
+		_, _ = b.Allow(suite.ctx, "k", Limit{Requests: 1, Period: time.Minute})
+		suite.True(b.Open(), "at the default failures")
+
+		now = now.Add(DefaultBreakerCooldown - time.Millisecond)
+		_, err := b.Allow(suite.ctx, "k", Limit{Requests: 1, Period: time.Minute})
+		suite.ErrorIs(err, ErrCircuitOpen, "within the default cooldown")
+		now = now.Add(time.Millisecond)
+		next.set(nil)
+		_, err = b.Allow(suite.ctx, "k", Limit{Requests: 1, Period: time.Minute})
+		suite.NoError(err, "after it")
 	}
 	suite.Equal(3, DefaultBreakerFailures)
 	suite.Equal(10*time.Second, DefaultBreakerCooldown)

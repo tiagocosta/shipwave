@@ -1,0 +1,19 @@
+package mocks
+
+import (
+	"context"
+
+	"github.com/stretchr/testify/mock"
+	"{{ .AppName }}/internal/domain"
+)
+
+var _ domain.{{ .EntityName }}Client = (*{{ .EntityName }}ClientMock)(nil)
+
+type {{ .EntityName }}ClientMock struct {
+	mock.Mock
+}
+
+func (m *{{ .EntityName }}ClientMock) Get(ctx context.Context, id string) (domain.{{ .EntityName }}Resource, error) {
+	args := m.Called(ctx, id)
+	return args.Get(0).(domain.{{ .EntityName }}Resource), args.Error(1)
+}

@@ -36,7 +36,7 @@ func (cli *ShipwaveCli) createConfigFiles(full bool) error {
 		Metrics:   cli.usesMetrics(),
 	}
 
-	files := []string{"config.go", "config_test.go"}
+	files := []string{"config.go", "config_test.go", "http_clients.go", "http_clients_test.go"}
 	if data.GRPC {
 		files = append(files, "grpc_clients.go", "grpc_clients_test.go")
 	}

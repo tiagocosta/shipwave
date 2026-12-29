@@ -33,6 +33,7 @@ import (
 	{{- if .GRPC }}
 	"github.com/tiagocosta/shipwave/pkg/grpcx"
 	{{- end }}
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
 	"github.com/tiagocosta/shipwave/pkg/logtest"
 	"github.com/tiagocosta/shipwave/pkg/tracex"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -267,6 +268,32 @@ func (suite *tracingTestSuite) Test_GivenRedis_WhenACommandRunsInARequest_ThenIt
 	suite.Equal(request.SpanContext().SpanID().String(), spanID(ping.GetParentSpanId()))
 	suite.Equal(map[string][]string{"shop": {"ping", "request"} }, collector.names(), "a command outside a request is not traced")
 	suite.Equal(1, suite.logs.Count("tracing on"), "one provider, for the connections and the rest")
+}
+
+// A request of the app's HTTP client, inside a request, is a span of its
+// trace, and the service called gets it to continue the trace.
+func (suite *tracingTestSuite) Test_GivenAnHttpClientCallInARequest_WhenSent_ThenItIsASpanOfItsTraceAndTheServiceGetsIt() {
+	collector, endpoint := suite.collect()
+	var traceparent string
+	billing := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		traceparent = r.Header.Get("traceparent")
+	}))
+	defer billing.Close()
+	app := suite.app(tracex.Settings{Endpoint: endpoint, ServiceName: "shop"}, func(cfg *config.Config) {
+		cfg.HTTPClients = []config.HTTPClient{ {Name: "billing", Settings: httpclient.Settings{BaseURL: billing.URL}}}
+	})
+	client, err := app.httpClient("billing")
+	suite.Require().NoError(err)
+	ctx, request := app.Tracing.Tracer("test").Start(context.Background(), "request")
+
+	suite.Require().NoError(client.Do(ctx, http.MethodGet, "/invoices/7", nil, nil))
+	request.End()
+	app.Close()
+
+	call := collector.span("GET billing", tracepb.Span_SPAN_KIND_CLIENT)
+	suite.Require().NotNil(call, "%v", collector.names())
+	suite.Equal(request.SpanContext().SpanID().String(), spanID(call.GetParentSpanId()))
+	suite.Equal("00-"+request.SpanContext().TraceID().String()+"-"+spanID(call.GetSpanId())+"-01", traceparent)
 }
 
 // spanID is the hex form of the id of a span received.

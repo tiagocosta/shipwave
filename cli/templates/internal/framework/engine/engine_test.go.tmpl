@@ -24,9 +24,8 @@ import (
 	"slices"
 	{{- end }}
 	"strings"
-	{{- if .Full }}
 	"sync"
-	{{- end }}
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,10 +65,12 @@ import (
 	{{- if .GRPC }}
 	"github.com/tiagocosta/shipwave/pkg/grpcx"
 	{{- end }}
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
 	{{- if .Full }}
 	"github.com/tiagocosta/shipwave/pkg/mailer"
 	"github.com/tiagocosta/shipwave/pkg/ratelimit"
 	{{- end }}
+	"github.com/tiagocosta/shipwave/pkg/requestid"
 	{{- if .GRPC }}
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -102,7 +103,7 @@ func (suite *engineTestSuite) SetupTest() {
 
 // testConfig is a configuration that opens no connection.
 func testConfig() *config.Config {
-	return &config.Config{
+	cfg := &config.Config{
 		ShutdownTimeout: time.Second,
 		HTTP:            config.HTTP{Port: "0"},
 		{{- if .GRPC }}
@@ -125,6 +126,11 @@ func testConfig() *config.Config {
 		PasswordHash: config.PasswordHash{Concurrency: 1, Wait: time.Second},
 		{{- end }}
 	}
+	// the HTTP services initHttpClients makes clients for: New fails for one
+	// that is not configured. No request is made to them.
+	//
+	//	cfg.HTTPClients = append(cfg.HTTPClients, config.HTTPClient{Name: "billing", Settings: httpclient.Settings{BaseURL: "http://127.0.0.1:1"}})
+	return cfg
 }
 
 // captureLogs sends the logs of app to the suite's recorder.
@@ -707,6 +713,139 @@ func (suite *engineTestSuite) Test_GivenNoGrpcClients_WhenClose_ThenLogsNothingA
 	suite.Empty(suite.logs.Records())
 }
 {{- end }}
+
+// httpClientApp is an app that calls the HTTP service "billing", served by
+// handler, and returns it with the count of the connections the server
+// closed.
+func (suite *engineTestSuite) httpClientApp(handler http.HandlerFunc) (*App, func() int) {
+	server := httptest.NewUnstartedServer(handler)
+	var mu sync.Mutex
+	closed := 0
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			mu.Lock()
+			closed++
+			mu.Unlock()
+		}
+	}
+	server.Start()
+	suite.T().Cleanup(server.Close)
+
+	cfg := testConfig()
+	cfg.HTTPClients = []config.HTTPClient{ {
+		Name:     "billing",
+		Prefix:   "HTTP_CLIENT_BILLING_",
+		Settings: httpclient.Settings{BaseURL: server.URL + "/v1", Timeout: 5 * time.Second, Token: "s3cret"},
+	}}
+	app := &App{Config: cfg}
+	suite.captureLogs(app)
+	return app, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return closed
+	}
+}
+
+func (suite *engineTestSuite) Test_GivenAConfiguredService_WhenHttpClient_ThenCallsItUntilClose() {
+	var got *http.Request
+	app, closed := suite.httpClientApp(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		_, _ = w.Write([]byte(`{"id":"inv-1"}`))
+	})
+
+	client, err := app.httpClient("billing")
+	suite.Require().NoError(err)
+	var invoice struct{ ID string }
+	suite.Require().NoError(client.Do(requestid.With(context.Background(), "req-1"), http.MethodGet, "/invoices/inv-1", nil, &invoice))
+
+	suite.Equal("inv-1", invoice.ID)
+	suite.Equal("/v1/invoices/inv-1", got.URL.Path, "under the base URL")
+	suite.Equal("Bearer s3cret", got.Header.Get("Authorization"))
+	suite.Equal("req-1", got.Header.Get(requestid.Header))
+	suite.Zero(closed(), "the connection is kept for the next requests")
+
+	app.Close()
+
+	suite.Eventually(func() bool { return closed() == 1 }, 5*time.Second, 10*time.Millisecond, "Close closes it")
+	suite.Nil(app.httpClients)
+	suite.noErrors()
+}
+
+func (suite *engineTestSuite) Test_GivenAServiceThatFails_WhenTheCircuitOpensAndCloses_ThenItIsLoggedOnce() {
+	var fail atomic.Bool
+	fail.Store(true)
+	app, _ := suite.httpClientApp(func(w http.ResponseWriter, _ *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	app.Config.HTTPClients[0].Settings.BreakerFailures = 1
+	app.Config.HTTPClients[0].Settings.BreakerCooldown = time.Millisecond
+	client, err := app.httpClient("billing")
+	suite.Require().NoError(err)
+	defer app.Close()
+
+	suite.Equal(http.StatusInternalServerError, httpclient.StatusCode(client.Do(context.Background(), http.MethodGet, "/", nil, nil)))
+	suite.ErrorIs(client.Do(context.Background(), http.MethodGet, "/", nil, nil), httpclient.ErrCircuitOpen)
+
+	opened, ok := suite.logs.Find("http client circuit opened: the service failed, its requests fail at once")
+	suite.Require().True(ok)
+	suite.Equal(slog.LevelWarn, opened.Level)
+	suite.Equal("billing", opened.Attrs["service"])
+	suite.Equal(time.Millisecond, opened.Attrs["retry_in"])
+
+	fail.Store(false)
+	time.Sleep(5 * time.Millisecond)
+	suite.Require().NoError(client.Do(context.Background(), http.MethodGet, "/", nil, nil))
+	suite.Equal(1, suite.logs.Count("http client circuit opened: the service failed, its requests fail at once"))
+	suite.Equal(1, suite.logs.Count("http client circuit closed: the service is back"))
+}
+
+func (suite *engineTestSuite) Test_GivenOptions_WhenHttpClient_ThenTheyWrapTheRequests() {
+	var signed string
+	app, _ := suite.httpClientApp(func(_ http.ResponseWriter, r *http.Request) { signed = r.Header.Get("X-Signature") })
+	sign := httpclient.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r = r.Clone(r.Context())
+			r.Header.Set("X-Signature", "signed "+r.URL.Path)
+			return next.RoundTrip(r)
+		})
+	})
+
+	client, err := app.httpClient("billing", sign)
+	suite.Require().NoError(err)
+	defer app.Close()
+
+	suite.Require().NoError(client.Do(context.Background(), http.MethodPost, "/invoices", map[string]int{"total": 1}, nil))
+	suite.Equal("signed /v1/invoices", signed)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func (suite *engineTestSuite) Test_GivenAServiceNotConfigured_WhenHttpClient_ThenFails() {
+	app, _ := suite.httpClientApp(http.NotFound)
+
+	client, err := app.httpClient("crm-api")
+
+	suite.Nil(client)
+	suite.EqualError(err, `http client "crm-api" is not configured: add it to HTTP_CLIENT_SERVICES, with its HTTP_CLIENT_CRM_API_BASE_URL`)
+	suite.Empty(app.httpClients)
+}
+
+func (suite *engineTestSuite) Test_GivenAMissingCertificate_WhenHttpClient_ThenFailsWithTheServiceName() {
+	app, _ := suite.httpClientApp(http.NotFound)
+	app.Config.HTTPClients[0].Settings.BaseURL = "https://billing.example.com"
+	app.Config.HTTPClients[0].Settings.TLSCAFile = suite.T().TempDir() + "/missing-ca.crt"
+
+	client, err := app.httpClient("billing")
+
+	suite.Nil(client)
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), `http client "billing": read CA`)
+	suite.Empty(app.httpClients)
+}
 
 func (suite *engineTestSuite) Test_GivenRedisSettings_WhenRedisOptions_ThenUsesThem() {
 	options := redisOptions(config.Redis{

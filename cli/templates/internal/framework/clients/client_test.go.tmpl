@@ -1,0 +1,120 @@
+package {{ .ClientPackage }}
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"{{ .AppName }}/internal/domain"
+	"github.com/stretchr/testify/suite"
+	"github.com/tiagocosta/shipwave/pkg/httpclient"
+)
+
+type clientTestSuite struct {
+	suite.Suite
+	ctx context.Context
+}
+
+func TestClientTestSuite(t *testing.T) {
+	suite.Run(t, new(clientTestSuite))
+}
+
+func (suite *clientTestSuite) SetupTest() {
+	suite.ctx = context.Background()
+}
+
+// client is the adapter on a test server that answers with handler, as the
+// engine makes it from HTTP_CLIENT_{{ .ClientCode }}_*.
+func (suite *clientTestSuite) client(handler http.HandlerFunc) *Client {
+	server := httptest.NewServer(handler)
+	suite.T().Cleanup(server.Close)
+	return suite.clientAt(server.URL)
+}
+
+func (suite *clientTestSuite) clientAt(url string) *Client {
+	hc, err := httpclient.New(httpclient.Settings{BaseURL: url + "/v1", Timeout: 5 * time.Second, Token: "s3cret"})
+	suite.Require().NoError(err)
+	suite.T().Cleanup(hc.CloseIdleConnections)
+	return NewClient(hc)
+}
+
+// status answers code with body.
+func status(code int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(code)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+func (suite *clientTestSuite) Test_GivenAnID_WhenGet_ThenItAsksTheServiceAndReadsItsAnswer() {
+	var got *http.Request
+	client := suite.client(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"a/b"}`)
+	})
+
+	res, err := client.Get(suite.ctx, "a/b")
+
+	suite.Require().NoError(err)
+	suite.Equal(domain.{{ .EntityName }}Resource{ID: "a/b"}, res)
+	suite.Equal(http.MethodGet, got.Method)
+	suite.Equal("/v1/resources/a%2Fb", got.URL.EscapedPath(), "the id is escaped")
+	suite.Equal("Bearer s3cret", got.Header.Get("Authorization"))
+}
+
+func (suite *clientTestSuite) Test_GivenAnIDTheServiceDoesNotHave_WhenGet_ThenItIsNotFound() {
+	client := suite.client(status(http.StatusNotFound, `{"error":"no such resource"}`))
+
+	_, err := client.Get(suite.ctx, "42")
+
+	suite.ErrorIs(err, domain.Err{{ .EntityName }}ResourceNotFound)
+	suite.ErrorIs(err, domain.ErrNotFound)
+}
+
+func (suite *clientTestSuite) Test_GivenTheServiceUnavailable_WhenGet_ThenTheClientsGetA503TheyMayRetry() {
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close()
+
+	for name, client := range map[string]*Client{
+		"5xx":  suite.client(status(http.StatusBadGateway, "")),
+		"429":  suite.client(status(http.StatusTooManyRequests, "")),
+		"down": suite.clientAt(down.URL),
+	} {
+		_, err := client.Get(suite.ctx, "42")
+
+		suite.ErrorIs(err, domain.ErrUnavailable, name)
+		suite.ErrorIs(err, httpclient.ErrUnavailable, name, "the cause, for the log")
+		e, ok := domain.AsError(err)
+		suite.Require().True(ok, name)
+		suite.Equal(domain.CodeUnavailable, e.Code, name)
+		suite.NotContains(e.Message, "/v1", "%s: nothing of the service reaches the clients", name)
+		after, ok := domain.RetryAfter(err)
+		suite.True(ok, name)
+		suite.Equal(time.Second, after, name)
+	}
+}
+
+func (suite *clientTestSuite) Test_GivenTheServiceRefusesTheRequest_WhenGet_ThenItIsAFailureOfTheApp() {
+	client := suite.client(status(http.StatusBadRequest, `{"error":"bad id"}`))
+
+	_, err := client.Get(suite.ctx, "42")
+
+	suite.Require().Error(err)
+	suite.Equal(http.StatusBadRequest, httpclient.StatusCode(err), "the cause, for the log")
+	_, ok := domain.AsError(err)
+	suite.False(ok, "a 500 to the clients, with no detail")
+	suite.ErrorContains(err, "{{ .ClientName }}: GET ")
+}
+
+func (suite *clientTestSuite) Test_GivenAnAnswerThatIsNotJSON_WhenGet_ThenItFails() {
+	client := suite.client(status(http.StatusOK, "<html>"))
+
+	_, err := client.Get(suite.ctx, "42")
+
+	suite.ErrorContains(err, "decode the response")
+	suite.NotErrorIs(err, domain.ErrUnavailable)
+}

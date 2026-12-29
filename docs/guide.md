@@ -53,13 +53,15 @@ What is easy to get wrong, or matters for security, stays in packages of
 | Package | What it does |
 |---------|--------------|
 | `pkg/env` | Loads `.env` and reads the settings, collecting every invalid value into one error |
+| `pkg/httpclient` | The client of an HTTP service the app calls: base URL, timeout, token sent only to its host, TLS, the request id, JSON in and out (`Do`), retries of the requests safe to repeat, a circuit breaker, and errors by category (`httpclient.ErrUnavailable`, `httpclient.ErrTimeout`, `httpclient.ErrCircuitOpen`, `*httpclient.StatusError`) |
+| `pkg/breaker` | A circuit breaker (`breaker.New`, `Enter`, `Leave`): after failures in a row the calls fail at once for a cooldown, then one tries again. The HTTP clients and the rate limiter use it |
 | `pkg/httpmw` | HTTP middlewares: client IP behind trusted proxies, request log, panic recovery, CORS |
 | `pkg/httpx` | `httpx.ClientIP(r)`, and the paths of the probes (`httpx.LivenessPath`, `httpx.ReadinessPath`, `httpx.IsProbe`), which the tracing and the metrics leave out |
 | `pkg/logx` | The app's `slog.Logger`: `LOG_LEVEL` and `LOG_FORMAT` parsed and checked, which requests the request logs record (`logx.Requests`: all, the failed and slow ones, or none), and the log scope of a request or a message (`logx.NewScope`, `logx.Add`), whose ids every record carries |
 | `pkg/requestid` | The request id: `X-Request-ID` (`x-request-id` in the gRPC metadata and the AMQP headers), accepted when well formed or made anew, in the context (`requestid.From(ctx)`) |
-| `pkg/tracex` | OpenTelemetry tracing: the provider that exports to an OTLP collector (off without an endpoint), the `OTEL_TRACES_SAMPLER` samplers, the W3C propagation, the HTTP middleware and the route name of the span (`tracex.SetRoute`), the gRPC server and client (`tracex.GRPCServer`, `tracex.GRPCClient`), the Redis commands (`tracex.Redis`), the spans only inside a request (`tracex.ChildOnly`), and the log handler that adds `trace_id` and `span_id` to the records |
+| `pkg/tracex` | OpenTelemetry tracing: the provider that exports to an OTLP collector (off without an endpoint), the `OTEL_TRACES_SAMPLER` samplers, the W3C propagation, the HTTP middleware and the route name of the span (`tracex.SetRoute`), the gRPC server and client (`tracex.GRPCServer`, `tracex.GRPCClient`), the HTTP clients (`tracex.HTTPClient`), the Redis commands (`tracex.Redis`), the spans only inside a request (`tracex.ChildOnly`), and the log handler that adds `trace_id` and `span_id` to the records |
 | `pkg/tracex/tracexgorm` | The GORM plugin that makes a span of each query of a request, with its SQL but not its values (apart from `tracex`, so the apps without a database do not depend on GORM) |
-| `pkg/metricx` | OpenTelemetry metrics: the provider that pushes to an OTLP/HTTP endpoint every `OTEL_METRIC_EXPORT_INTERVAL` (off without an endpoint), the Go runtime metrics, the HTTP middleware that measures the requests by method, status code and route (`metricx.HTTP`, `metricx.SetRoute`), the pools of the database (`metricx.DBPool`) and of Redis, the Redis commands (`metricx.Redis`), the requests a rate limit counts, by outcome (`metricx.RateLimiter`), and the buckets of the durations (`metricx.DurationBuckets`) |
+| `pkg/metricx` | OpenTelemetry metrics: the provider that pushes to an OTLP/HTTP endpoint every `OTEL_METRIC_EXPORT_INTERVAL` (off without an endpoint), the Go runtime metrics, the HTTP middleware that measures the requests by method, status code and route (`metricx.HTTP`, `metricx.SetRoute`), the requests of the HTTP clients (`metricx.HTTPClient`), the pools of the database (`metricx.DBPool`) and of Redis, the Redis commands (`metricx.Redis`), the requests a rate limit counts, by outcome (`metricx.RateLimiter`), and the buckets of the durations (`metricx.DurationBuckets`) |
 | `pkg/metricx/metricxgrpc` | The gRPC server and client handlers that measure the calls by method and status code (apart from `metricx`, so the apps without gRPC do not depend on it) |
 | `pkg/metricx/metrictest` | A provider that keeps what it measures, for the tests (`metrictest.New(t)`), and its histograms, sums and gauges by attributes |
 | `pkg/gormlog` | GORM's logger on `slog`: the slow queries, with their SQL but not its values, and the ids of their context; no record of a failed query, whose error goes to the caller |
@@ -113,7 +115,7 @@ shipwave make entity --help
 `new` and `version` run anywhere. The `make` and `migrate` commands must run from the root
 folder of a generated project: `make entity`, `make migration` and every `migrate`
 subcommand read the project's `.env`, and fail with a clear error when it is not there
-(as does `make grpc-service`).
+(as do `make grpc-service` and `make http-client`).
 
 Generators never overwrite your code: when a file they would create already exists, the
 command fails and leaves the file untouched. The only exceptions are files shared by
@@ -189,6 +191,7 @@ shipwave new <name> [--with-auth] [--with-grpc] [--with-messaging] [--router std
 | `shipwave make middleware <name>` | Middleware skeleton in `internal/framework/http/middlewares`. A name whose type the project already declares, such as `auth` or `rate_limit` with auth, is refused |
 | `shipwave make migration <name>` | A `<timestamp>_<name>.up.sql` / `.down.sql` pair in `migrations/`, sharing the same version |
 | `shipwave make grpc-service <name>` | With `--with-grpc`: a gRPC service, its contract in `proto/` and its server with a test (see [Creating a gRPC service](#creating-a-grpc-service)) |
+| `shipwave make http-client <name>` | The client of an HTTP service the app calls: the port in `internal/domain`, its adapter in `internal/framework/clients` with a test, and its mock (see [HTTP clients](#http-clients)) |
 | `shipwave make consumer <name> --event <event> [--from <app>]` | With `--with-messaging`: a consumer of an event, of this app or of another, in `internal/framework/messaging/consumers`, with a test (see [Creating a consumer](#creating-a-consumer)) |
 
 - `make entity` turns a plural name into a singular one: `cars` creates a `car` entity,
@@ -1013,6 +1016,15 @@ any character, such as a password with spaces or quotes.
 | `SMTP_QUEUE_SIZE` | Auth: e-mails waiting to be sent in the background; more are dropped and logged | `100` |
 | `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME` | Sender | - |
 | `SMTP_FRONTEND_URL` | Front-end URL used in the activation and password reset links | - |
+| `HTTP_CLIENT_SERVICES` | Comma-separated names of the [HTTP services the app calls](#http-clients); each one is configured by its own `HTTP_CLIENT_<NAME>_*` variables | empty |
+| `HTTP_CLIENT_<NAME>_BASE_URL` | `http://` or `https://` URL the paths of the requests are added to, such as `https://billing.example.com/v1` (required) | - |
+| `HTTP_CLIENT_<NAME>_TIMEOUT` | How long a request may take, reading the answer included; `0` sets none | `10s` |
+| `HTTP_CLIENT_<NAME>_TOKEN`, `_AUTH_HEADER` | Credential of the service, sent only to its host: as `Authorization: Bearer <token>`, or in `_AUTH_HEADER` (such as `X-API-Key`) as it is. On Kubernetes, the token goes in `secrets.env` | empty |
+| `HTTP_CLIENT_<NAME>_TLS_CA_FILE` | CA of the service's certificate (empty: the system's CAs); `https://` only | empty |
+| `HTTP_CLIENT_<NAME>_TLS_CERT_FILE`, `_TLS_KEY_FILE` | Client certificate, for services that require mutual TLS | empty |
+| `HTTP_CLIENT_<NAME>_MAX_RESPONSE_MB` | Largest answer read (MB) | `4` |
+| `HTTP_CLIENT_<NAME>_RETRY_MAX` | Retries of the requests safe to repeat (GET, HEAD, OPTIONS, PUT, DELETE, or with an `Idempotency-Key`) that got no answer, a 429, 502, 503 or 504, within the timeout; `0` turns them off (at most `10`) | `2` |
+| `HTTP_CLIENT_<NAME>_BREAKER_FAILURES`, `_BREAKER_COOLDOWN` | Failures in a row (the network, a timeout or a 5xx) that open the circuit, and how long it stays open; `0` failures turns the breaker off | `5`, `30s` |
 | `GRPC_SERVER_PORT` | Port of the [gRPC server](#grpc-server), on every interface. Empty: no gRPC server. This and the other `GRPC_*` variables exist only in projects created `--with-grpc` | empty |
 | `GRPC_SERVER_TLS_ENABLED` | TLS for gRPC; `true` requires `GRPC_SERVER_TLS_CERT_FILE` and `GRPC_SERVER_TLS_KEY_FILE` | `true` |
 | `GRPC_SERVER_TLS_CA_FILE` | CA that signs the client certificates: turns on mutual TLS | empty |
@@ -1441,6 +1453,117 @@ In a chi `v1.Route("/cars", ...)`, `cars.Post("/", ...)` answers both `/cars` an
   (`handlers/pagination.go`).
 - **Tests** call a handler directly, with no router: `httptest.NewRequest`, then
   `req.SetPathValue("id", "42")` and `req.WithContext(auth.WithAuthentication(...))`.
+
+### HTTP clients
+
+Every project can call the HTTP APIs of other services: a payment provider, a CRM,
+another app. List them in `HTTP_CLIENT_SERVICES` and configure each one with its own
+`HTTP_CLIENT_<NAME>_*` variables (the name in upper case, with `-` as `_`). Only
+`_BASE_URL` is required (see the [configuration](#configuration-env) and the commented
+example in the generated `.env`):
+
+```
+HTTP_CLIENT_SERVICES=billing,crm
+
+HTTP_CLIENT_BILLING_BASE_URL=https://billing.example.com/v1
+HTTP_CLIENT_BILLING_TOKEN=sk_live_...
+
+HTTP_CLIENT_CRM_BASE_URL=https://crm.internal:8443/api
+HTTP_CLIENT_CRM_TOKEN=...
+HTTP_CLIENT_CRM_AUTH_HEADER=X-API-Key
+HTTP_CLIENT_CRM_TLS_CA_FILE=certs/internal-ca.crt
+HTTP_CLIENT_CRM_TIMEOUT=3s
+```
+
+`shipwave make http-client <name>` creates the client of a service: the port the usecases
+depend on, with an example call, in `internal/domain/<name>_client.go`; its adapter, with
+a test against a test server, in `internal/framework/clients/<package>`; and the mock of
+the port, in `internal/mocks`. It changes no existing file: it prints the lines to add to
+the engine, to the `testConfig` of the engine's test and to `.env`.
+
+```bash
+shipwave make http-client billing
+# PaymentGateway, payment_gateway and payment-gateway create the payment-gateway
+# service, configured by HTTP_CLIENT_PAYMENT_GATEWAY_*, in the paymentgateway package
+shipwave make http-client PaymentGateway
+```
+
+The configuration reads the variables into `cfg.HTTPClients`, in
+`internal/framework/config/http_clients.go`. The engine's `initHttpClients` makes the
+client of each service with `app.httpClient`, and gives it to the adapter that
+implements the port of the domain, a field of `app.Clients`:
+
+```go
+func (app *App) initHttpClients() error {
+	client, err := app.httpClient("billing")
+	if err != nil {
+		return err // "billing" is not in HTTP_CLIENT_SERVICES, or its certificates cannot be read
+	}
+	app.Clients.Billing = billing.NewClient(client)
+	return nil
+}
+```
+
+The adapter calls the service with `pkg/httpclient`, and turns its errors into the
+domain's with `serviceError`: the service down, slow or busy is
+`domain.ErrServiceUnavailable`, a 503 with `Retry-After` the app's clients may retry,
+logged with its cause; any other error is a failure of the app, a 500 without details.
+An answer the call expects, such as a 404, becomes an error of the domain:
+
+```go
+func (c *Client) Invoice(ctx context.Context, id string) (domain.Invoice, error) {
+	var res invoice
+	err := c.http.Do(ctx, http.MethodGet, "/invoices/"+url.PathEscape(id), nil, &res)
+	switch {
+	case err == nil:
+		return res.toDomain(), nil
+	case httpclient.StatusCode(err) == http.StatusNotFound:
+		return domain.Invoice{}, domain.ErrInvoiceNotFound
+	default:
+		return domain.Invoice{}, serviceError(err)
+	}
+}
+```
+
+`Do` sends `in` as JSON and decodes the answer into `out`. For anything else, such as a
+file upload, `NewRequest` and `Send` keep the same errors, and `HTTPClient()` is the plain
+`*http.Client`.
+
+- **No request hangs forever.** Each one gets `HTTP_CLIENT_<NAME>_TIMEOUT`, reading the
+  answer included; a shorter deadline in the context is kept. The answer read by `Do` is
+  limited to `_MAX_RESPONSE_MB`.
+- **The token stays with its service.** It is sent only to the host of the base URL: a
+  redirect to another host does not get it. A path with a scheme or a host is refused.
+- **The request id goes on.** The requests send the request id of their `ctx` in
+  `X-Request-ID`, so the service called can log with it.
+- **The errors tell what to do.** `httpclient.ErrUnavailable` is a request that may work
+  later: the network, a 5xx, a 429 or the timeout (`httpclient.ErrTimeout`). Any other
+  answer is a `*httpclient.StatusError`, with the status, the headers and the start of the
+  body; `httpclient.StatusCode(err)` reads its status. The errors carry the URL without its
+  query, which may hold a secret.
+- **Retries only when safe.** A request that got no answer, or a 429, 502, 503 or 504,
+  is sent again up to `_RETRY_MAX` times, if repeating it cannot run it twice: its method
+  is idempotent (GET, HEAD, OPTIONS, PUT, DELETE), or it has an `Idempotency-Key` header
+  (`httpclient.IdempotencyKeyHeader`), which the service uses to run it once. A POST or
+  a PATCH without one, such as a payment, is sent once. The waits double from 100ms up
+  to 2s, half of them random, or are the `Retry-After` of the answer; a `Retry-After`
+  over 10s, or a wait past the timeout, returns the answer instead. A 500 is not retried:
+  the request itself may be the cause.
+- **A failing service is left alone for a while.** After `_BREAKER_FAILURES` failures in a
+  row (the network, a timeout or a 5xx; each attempt counts), the circuit opens: the
+  requests fail at once with `httpclient.ErrCircuitOpen`, an `ErrUnavailable`, without
+  waiting for the timeout, for `_BREAKER_COOLDOWN`. Then one request tries the service,
+  and closes the circuit if it works. The engine logs when it opens (warn) and closes.
+  A request canceled by its caller does not count, and the service's 4xx are answers,
+  not failures.
+- **They are observed.** With `--with-tracing`, each attempt is a span, and the service
+  gets the trace to continue it; with `--with-metrics`, its duration and outcome are
+  measured by service (see [Tracing](#tracing---with-tracing) and
+  [Metrics](#metrics---with-metrics)).
+- **Mistakes fail early.** A listed service without `_BASE_URL`, invalid settings and any
+  `HTTP_CLIENT_*` variable that belongs to no listed service stop the app at startup, as
+  do unreadable certificates and a client made for a service that is not listed.
+  `app.Close` closes the connections kept open.
 
 ### gRPC server
 
@@ -2040,11 +2163,18 @@ open http://localhost:16686   # the traces, by service
     `redis.pipeline get set`), with its name, never its keys or values. A miss is not an
     error; the setup of a new connection is not traced;
   - each **call to another service** of `dialGrpc` (`tracex.GRPCClient`), which sends the
-    trace in the `traceparent` metadata, so the service called continues it.
+    trace in the `traceparent` metadata, so the service called continues it;
+  - each **request to an HTTP service** of `httpClient` (`tracex.HTTPClient`), named after
+    the method and the service (`GET billing`), until the answer is read. Each attempt of
+    a retried request is a span; one stopped by the open circuit, never sent, has none. An
+    answer from 400 up or a failure is an error, by its kind (`error.type`: `503`,
+    `timeout`, `network`...). It has the URL without the query. The service gets the
+    `traceparent`, but not the `baggage`: it may carry what the app's own caller sent, and
+    the service is often someone else's.
 
-  They are made only inside the span of a request (`tracex.ChildOnly`): a query of the
-  token cleanup or of the outbox relay, which poll the database, makes no trace of its
-  own. Pass the request's `ctx` (`db.WithContext(ctx)`, as the repositories do) or the
+  The queries and the Redis commands make spans only inside the span of a request
+  (`tracex.ChildOnly`): a query of the token cleanup or of the outbox relay, which poll
+  the database, makes no trace of its own. Pass the request's `ctx` (`db.WithContext(ctx)`, as the repositories do) or the
   query is not part of its trace.
 - **The trace goes on from the caller.** A request with the W3C `traceparent` header
   (and `baggage`) continues the caller's trace, so a front-end or another app that
@@ -2140,6 +2270,16 @@ open http://localhost:9090        # query: http_server_request_duration_seconds_
   the client side (`rpc.client.call.duration`, `metricxgrpc.Client`). The health and
   reflection calls are not measured. With `--with-tracing`, the measures come before the
   span, so the call runs in the span of the tracing.
+- **Each request to an HTTP service** of `httpClient` (`metricx.HTTPClient`), until the
+  headers of the answer: `http.client.request.duration`, by service (`service.peer.name`,
+  its name in `HTTP_CLIENT_SERVICES`), method and status code, with `error.type` when it
+  fails (the status from 400 up, `timeout`, `network`...). Each attempt of a retried
+  request counts; those stopped by the open circuit, never sent, do not. The path is not
+  measured. For instance, the failures of each service:
+
+  ```promql
+  sum by (service_peer_name, error_type) (rate(http_client_request_duration_seconds_count{error_type!=""}[5m]))
+  ```
 - **The pool of the database** (`metricx.DBPool`, read from `database/sql` at each export),
   named after the database (`db.client.connection.pool.name`): the connections by state
   (`db.client.connection.count`, `used` or `idle`), the most it may open
@@ -2755,7 +2895,8 @@ make lint       # gofmt, go vet and modernize
   those without `--with-tracing` on OpenTelemetry, nor those without `--with-metrics`
   on the metrics, nor a project with metrics only on the tracing or gRPC), and run
   `make proto` and `make grpc-service`, building and testing the new service registered
-  with the lines the command prints (when protoc is installed). They run `make consumer`
+  with the lines the command prints (when protoc is installed), and `make http-client`,
+  wiring the client in the engine and its test with the printed lines. They run `make consumer`
   the same way, for an event of the app and one of another (`--from`), declaring the
   exchange and the queues and registering the consumers with the printed lines, and
   `make entity` in a project of each router, with and without the auth, pasting the
@@ -2913,8 +3054,8 @@ it.
 The project is under active development: see `shipwave version` for the version you run.
 
 - Supported databases: PostgreSQL, MySQL and MariaDB (MariaDB uses the MySQL templates).
-- `make consumer` and `make grpc-service` do not edit the topology or the engine: they
-  print the lines to add.
+- `make consumer`, `make grpc-service` and `make http-client` do not edit the topology,
+  the engine or `.env`: they print the lines to add.
 - The HTTP server reads its TLS certificate at startup and does not reload it: restart
   the app after renewing it, or let a proxy hold the certificate.
 - The rate limit covers the HTTP routes. The gRPC methods have no limit per IP; a
