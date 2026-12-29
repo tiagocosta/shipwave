@@ -14,6 +14,7 @@ and each feature, in detail. For what shipwave is and a quick start, see the
 - [Tracing (`--with-tracing`)](#tracing---with-tracing)
 - [Metrics (`--with-metrics`)](#metrics---with-metrics)
 - [Messaging (`--with-messaging`)](#messaging---with-messaging)
+- [Several services](#several-services)
 - [Deploy](#deploy)
 - [Working on the project](#working-on-the-project)
 - [Status and known limitations](#status-and-known-limitations)
@@ -2629,6 +2630,340 @@ The package holds the parts that are easy to get wrong, for the app's own code:
 | `conn.Channel()` | A new channel on the current connection; `ErrNotConnected` while reconnecting |
 | `conn.Ping(ctx)` | Why the connection cannot be used: `ErrNotConnected` while reconnecting, `ErrClosed` after `Close`; nil when it is up. It does not go to the broker. The readiness of the app reports it as `messaging` |
 | `amqpx.DeclareQueue(ch, q)` | Declares the queue, its bindings, its dead letter queue and its retry queues, of `q.Type` (`amqpx.Classic` or `amqpx.Quorum`, `ParseQueueType`); `RetryQueue` and `DeadLetterQueue` give their names |
+
+## Several services
+
+A system of a few services, each generated with shipwave: the front-end talks to one of
+them, the **edge**, the only one reached from outside. The others talk to each other
+directly. The example is an appointment booking system that takes a deposit, with three
+services:
+
+```
+front-end ──HTTPS, access token──> accounts   the edge: users, login, the API of the front-end
+                                      │
+                                      ├──gRPC, mutual TLS──> bookings   the schedule and the bookings
+                                      └──gRPC, mutual TLS──> billing    the deposits, the payment provider
+
+bookings ──bookings.created──> billing     requests the deposit    (RabbitMQ)
+billing  ──deposits.paid─────> bookings    confirms the booking    (RabbitMQ)
+```
+
+```bash
+shipwave new github.com/acme/accounts --with-auth --with-grpc
+shipwave new github.com/acme/bookings --with-grpc --with-messaging
+shipwave new github.com/acme/billing --with-grpc --with-messaging
+```
+
+- **Each service has its own database.** None reads the tables of another: it asks by gRPC,
+  or keeps what it needs from the events.
+- **Only the edge has users and tokens.** An access token is checked against the database
+  of `accounts` at each request, so a logout or a block takes effect at once, and the
+  other services never see a token.
+- **The edge is not a plain gateway.** It has the routes the screens need, and puts
+  together in one answer what comes from several services. The rules stay with their
+  owners: `bookings` decides what a booking may do, not the edge.
+- **Call for an answer, publish what happened.** The edge calls when the user waits for
+  the answer. The rest goes by [events](#between-apps), which wait for a service that is
+  down.
+
+Start with one app, and split it when a part needs its own release, scale or team: a
+module in the same app is simpler than a service.
+
+### Who the user is
+
+The edge authenticates the user, and tells the others who asks in a field of the request,
+such as `customer_id`. This is `proto/bookings/v1/bookings.proto`, created by
+`shipwave make grpc-service bookings` in `bookings` and copied to `accounts`:
+
+```proto
+// BookingsService is called by the other services, never from outside. The
+// edge authenticated the user: customer_id is who asks, and an answer has
+// only what is theirs.
+service BookingsService {
+  rpc ListUpcomingBookings(ListUpcomingBookingsRequest) returns (ListUpcomingBookingsResponse);
+}
+
+message ListUpcomingBookingsRequest {
+  uint64 customer_id = 1;
+}
+
+message ListUpcomingBookingsResponse {
+  repeated Booking bookings = 1;
+}
+
+message Booking {
+  uint64 id = 1;
+  google.protobuf.Timestamp starts_at = 2;
+  string status = 3;
+}
+```
+
+`bookings` trusts the `customer_id` it gets, so two things must hold:
+
+- **Only your services can call it.** Mutual TLS lets in only the callers with a
+  certificate of the internal CA (`GRPC_SERVER_TLS_CA_FILE`). Any of them could name any
+  customer, so sign certificates for your services only, and on Kubernetes let only the
+  pods that call it reach the port, with a `NetworkPolicy`.
+- **It is never exposed.** Only `accounts` has an Ingress. The HTTP port of the others is
+  for their probes.
+
+The service that owns the data filters it by that customer, in the query, and refuses a
+request without one:
+
+```go
+// bookings: internal/framework/grpc/servers/bookings.go
+func (s *BookingsServer) ListUpcomingBookings(ctx context.Context, req *bookingsv1.ListUpcomingBookingsRequest) (*bookingsv1.ListUpcomingBookingsResponse, error) {
+	if req.GetCustomerId() == 0 {
+		// never "the bookings of everyone"
+		return nil, status.Error(codes.InvalidArgument, "customer_id is required")
+	}
+	bookings, err := s.listUpcoming.Execute(ctx, uint(req.GetCustomerId()))
+	if err != nil {
+		return nil, statusError(ctx, err)
+	}
+
+	res := &bookingsv1.ListUpcomingBookingsResponse{}
+	for _, b := range bookings {
+		res.Bookings = append(res.Bookings, &bookingsv1.Booking{
+			Id: uint64(b.ID), StartsAt: timestamppb.New(b.StartsAt), Status: b.Status,
+		})
+	}
+	return res, nil
+}
+```
+
+### A route of the edge
+
+`GET /api/v1/bookings` lists the bookings of the user, from `bookings`, each with the
+status of its deposit, from `billing`. The domain of `accounts` says what it needs, not
+where it comes from:
+
+```go
+// accounts: internal/domain/booking.go
+// DepositUnknown is the status of a deposit billing could not tell now.
+const DepositUnknown = "unknown"
+
+// Booking is a booking of the bookings service, as the front-end shows it.
+type Booking struct {
+	ID       uint
+	StartsAt time.Time
+	Status   string
+	// Deposit is the status of its deposit, from billing: empty without
+	// one, DepositUnknown when billing did not answer.
+	Deposit string
+}
+
+// BookingDirectory reads the bookings. The domain does not know it is a call
+// to another service.
+type BookingDirectory interface {
+	ListUpcoming(ctx context.Context, customerID uint) ([]Booking, error)
+}
+
+// DepositDirectory reads the status of the deposits, by booking.
+type DepositDirectory interface {
+	ListStatuses(ctx context.Context, customerID uint, bookingIDs []uint) (map[uint]string, error)
+}
+```
+
+The usecase decides what each failure means. Without `bookings` there is nothing to show;
+without `billing`, the bookings still are:
+
+```go
+// accounts: internal/usecase/bookings.go
+func (uc *ListMyBookingsUsecase) Execute(ctx context.Context, userID uint) ([]domain.Booking, error) {
+	bookings, err := uc.bookings.ListUpcoming(ctx, userID)
+	if err != nil {
+		return nil, err // no bookings, no page
+	}
+	if len(bookings) == 0 {
+		return bookings, nil
+	}
+
+	ids := make([]uint, len(bookings))
+	for i, b := range bookings {
+		ids[i] = b.ID
+	}
+	statuses, err := uc.deposits.ListStatuses(ctx, userID, ids)
+	if err != nil {
+		// the bookings are still worth showing without the deposits
+		slog.WarnContext(ctx, "bookings listed without their deposits", "error", err)
+	}
+	for i := range bookings {
+		bookings[i].Deposit = statuses[bookings[i].ID]
+		if err != nil {
+			bookings[i].Deposit = domain.DepositUnknown
+		}
+	}
+	return bookings, nil
+}
+```
+
+`accounts` has no rule of bookings or deposits here: its `Booking` is only what the screen
+shows, and the usecase only puts the answers together. Whether a slot is free or a deposit
+is refunded is decided by the service that owns it. A rule that another edge would have to
+repeat does not belong in this one.
+
+The adapters call the services with the clients `protoc` generated. `serviceError` tells a
+service that is down or slow, a 503 the front-end may retry, from a failure of the app:
+
+```go
+// accounts: internal/framework/grpc/clients/errors.go
+// serviceError turns the error of a call to service into one of the app. The
+// service down, slow or busy is domain.ErrServiceUnavailable: a 503 the
+// front-end may retry. Any other error is a failure of the app: a 500.
+func serviceError(service string, err error) error {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return fmt.Errorf("%s: %w: %w", service, domain.ErrServiceUnavailable, err)
+	}
+	return fmt.Errorf("%s: %w", service, err)
+}
+
+// accounts: internal/framework/grpc/clients/bookings.go
+func (d *BookingDirectory) ListUpcoming(ctx context.Context, customerID uint) ([]domain.Booking, error) {
+	res, err := d.bookings.ListUpcomingBookings(ctx, &bookingsv1.ListUpcomingBookingsRequest{CustomerId: uint64(customerID)})
+	if err != nil {
+		return nil, serviceError("bookings", err)
+	}
+	bookings := make([]domain.Booking, 0, len(res.GetBookings()))
+	for _, b := range res.GetBookings() {
+		bookings = append(bookings, domain.Booking{ID: uint(b.GetId()), StartsAt: b.GetStartsAt().AsTime(), Status: b.GetStatus()})
+	}
+	return bookings, nil
+}
+```
+
+The adapter of the deposits is alike, on `depositsv1.DepositsServiceClient`. The handler
+takes the user from the token, never from the request:
+
+```go
+// accounts: internal/framework/http/handlers/bookings.go
+// List answers GET /bookings.
+func (h *BookingsHandler) List(w http.ResponseWriter, r *http.Request) {
+	user, err := auth.GetAuthenticatedUser(r.Context())
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+	// the id comes from the token, never from the request
+	bookings, err := h.listMine.Execute(r.Context(), user.ID)
+	if err != nil {
+		RespondError(w, r, err)
+		return
+	}
+
+	// ...answer them as JSON, with RespondSuccess
+}
+```
+
+Wire it in the engine, as in [A complete gRPC example](#a-complete-grpc-example): the
+clients in `initGrpcClients` (`app.dialGrpc("bookings")` and `app.dialGrpc("billing")`),
+the handler in `initHandlers`, and the route beside the other protected ones:
+
+```go
+protected.GET("/bookings", handlers.Bookings.List)
+```
+
+The generated tests ask for three more lines: the route in the list of `routes_test.go`,
+its path in `resourcePrefixes` there (see [Authorization](#authorization)), and the two
+services in the `GRPCClients` of the `testConfig` of `engine_test.go`, as the engine does
+not start without them.
+
+### The settings
+
+Each service has a certificate signed by the internal CA, which names its host:
+
+```
+# .env of accounts
+GRPC_CLIENT_SERVICES=bookings,billing
+
+GRPC_CLIENT_BOOKINGS_TARGET=dns:///bookings:50051
+GRPC_CLIENT_BOOKINGS_TLS_CA_FILE=certs/internal-ca.crt
+GRPC_CLIENT_BOOKINGS_TLS_CERT_FILE=certs/accounts.crt
+GRPC_CLIENT_BOOKINGS_TLS_KEY_FILE=certs/accounts.key
+GRPC_CLIENT_BOOKINGS_TIMEOUT=2s
+
+GRPC_CLIENT_BILLING_TARGET=dns:///billing:50051
+GRPC_CLIENT_BILLING_TLS_CA_FILE=certs/internal-ca.crt
+GRPC_CLIENT_BILLING_TLS_CERT_FILE=certs/accounts.crt
+GRPC_CLIENT_BILLING_TLS_KEY_FILE=certs/accounts.key
+# short: the page goes on without the deposits
+GRPC_CLIENT_BILLING_TIMEOUT=500ms
+
+# .env of bookings; billing is alike
+GRPC_SERVER_PORT=50051
+GRPC_SERVER_TLS_ENABLED=true
+GRPC_SERVER_TLS_CERT_FILE=certs/bookings.crt
+GRPC_SERVER_TLS_KEY_FILE=certs/bookings.key
+GRPC_SERVER_TLS_CA_FILE=certs/internal-ca.crt
+```
+
+The default timeout of a client is for any call; give each service the time its answer is
+worth. With `billing` down or slow, the route answers within that time:
+
+```json
+{"data": [{"id": 41, "starts_at": "2027-01-15T17:00:00Z", "status": "confirmed", "deposit": "unknown"}]}
+```
+
+The request id of the front-end's request goes on to both services, so one id finds its
+logs in the three. With `--with-tracing` in all of them, one trace shows the whole request,
+and the events it published.
+
+### What goes by events
+
+Booking a time slot does not wait for the payment provider. `bookings` saves the booking as
+pending and publishes `bookings.created` in the same transaction (see
+[Messaging](#messaging---with-messaging)). `billing` requests the deposit from the provider,
+through a client made by [`make http-client`](#http-clients), and publishes `deposits.paid`
+when it is paid, which confirms the booking:
+
+```bash
+# in billing
+shipwave make consumer RequestDeposit --event bookings.created --from bookings
+# in bookings
+shipwave make consumer ConfirmBooking --event deposits.paid --from billing
+```
+
+With `billing` or the provider down, customers still book: the events wait. The price is that
+the two services agree a moment later, so the screens need the state in between
+(`pending`), and a booking nobody paid for must expire. An event may arrive twice: the inbox
+skips the repeated one, but send the provider an `Idempotency-Key`, such as the booking's
+id, as the inbox cannot undo a charge.
+
+### Between the services
+
+`bookings` and `billing` do not go back through the edge to reach each other:
+
+| The service needs to | Use | Example |
+|---|---|---|
+| Say that something happened | An event | `bookings.created` makes `billing` request the deposit |
+| Have an answer before it goes on | gRPC, with mutual TLS | `billing` asks `bookings` whether a booking can still be canceled, before a refund |
+| Read the same data of another all the time | Events, and a copy of its own | `billing` keeps the time of the booking, which came in the event |
+
+When in doubt, use an event: with the other service down, the work waits instead of
+failing. For the calls:
+
+- **One direction only.** If `billing` calls `bookings`, `bookings` tells `billing` by
+  events. Two services that call each other go down together.
+- **No long chains.** Each service in the way of a request adds its latency and its
+  failures.
+- **Say on whose behalf.** A call made for a user has the `customer_id`. One the system
+  makes on its own, such as a job that expires bookings, has no user: give it a method of
+  its own, rather than accept an empty `customer_id`.
+- **Mutual TLS tells that the caller is one of your services, not which one.** For a
+  method only `billing` may call, check the name in its certificate, in an interceptor of
+  your own.
+
+### When one edge is not enough
+
+- **The edge is the way in for everything:** run at least two replicas. The rate limits
+  are already shared by them, in Redis.
+- **Other clients need other answers**, such as a mobile app or partners: give them an edge
+  of their own.
+- **The front-end must call the services directly.** Each one then has to check the token:
+  asking `accounts` for it, with a short cache, keeps the logout and the block almost
+  immediate; a signed token (JWT) needs no call, but stays valid until it expires.
+  Either one is code of your own: shipwave's tokens are made for a single edge.
 
 ## Deploy
 
