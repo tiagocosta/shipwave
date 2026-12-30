@@ -517,8 +517,9 @@ Authentication uses **opaque tokens** (not JWT); only their hash is stored, in t
   once.
 - **Login** creates an *access* + *refresh* token pair, tied to a `session_id` that keeps
   the user agent and the IP. An inactive account (`ACCOUNT_INACTIVE`) or one an admin
-  blocked (`ACCOUNT_BLOCKED`) is reported only after the right password, so a login
-  attempt does not reveal which e-mails are registered.
+  blocked (`ACCOUNT_BLOCKED`) is reported only after the right password, and the password
+  is hashed for an unknown e-mail too (`PasswordHasher.CompareUnknown`), so neither the
+  answer of a login nor its time reveals which e-mails are registered.
 - **Reuse of a rotated refresh token** means a copy was stolen: every session of the user
   is ended.
 - **Refresh** issues a new access token from the refresh token (`parent_id`) and
