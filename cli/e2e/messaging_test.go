@@ -300,7 +300,7 @@ func (suite *e2eTestSuite) withOrderPaid(dir string) {
 func (suite *e2eTestSuite) liveServices(projects ...string) (env func(project string) []string) {
 	ctx := context.Background()
 
-	pg, err := postgres.Run(ctx, "postgres:16-alpine",
+	pg, err := postgres.Run(ctx, "postgres:18-alpine",
 		postgres.WithDatabase(projects[0]), postgres.WithUsername("postgres"), postgres.WithPassword("password"),
 		postgres.BasicWaitStrategies())
 	testcontainers.CleanupContainer(suite.T(), pg)

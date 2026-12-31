@@ -125,7 +125,7 @@ func (suite *liveDatabaseTestSuite) createUser(admin Settings) {
 func (suite *liveDatabaseTestSuite) run() (testcontainers.Container, string, error) {
 	switch suite.dbType {
 	case Postgres:
-		c, err := postgres.Run(suite.ctx, "postgres:16-alpine",
+		c, err := postgres.Run(suite.ctx, "postgres:18-alpine",
 			postgres.WithDatabase(liveDatabase), postgres.WithUsername("postgres"), postgres.WithPassword(liveAdminPassword),
 			postgres.BasicWaitStrategies())
 		return c, "5432/tcp", err

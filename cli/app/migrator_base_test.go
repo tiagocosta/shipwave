@@ -124,7 +124,7 @@ func (suite *migratorBaseTestSuite) TestResetMigrationsReturnsError() {
 func (suite *migratorBaseTestSuite) postgres() database.Settings {
 	testcontainers.SkipIfProviderIsNotHealthy(suite.T())
 	ctx := context.Background()
-	container, err := postgres.Run(ctx, "postgres:16-alpine",
+	container, err := postgres.Run(ctx, "postgres:18-alpine",
 		postgres.WithDatabase("shop"), postgres.WithUsername("shipwave"), postgres.WithPassword("shipwave"),
 		postgres.BasicWaitStrategies())
 	testcontainers.CleanupContainer(suite.T(), container)

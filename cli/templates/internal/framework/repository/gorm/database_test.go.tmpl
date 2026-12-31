@@ -36,7 +36,7 @@ import (
 
 const (
 {{- if eq .Database "postgres" }}
-	testDatabaseImage = "postgres:16-alpine"
+	testDatabaseImage = "postgres:18-alpine"
 	testDatabasePort  = "5432/tcp"
 {{- else if eq .Database "mariadb" }}
 	testDatabaseImage = "mariadb:10.6"

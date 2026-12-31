@@ -18,7 +18,7 @@ const kind = "sigs.k8s.io/kind@v0.33.0"
 
 // The images of the services of the cluster, loaded from the machine.
 const (
-	k8sPostgresImage = "postgres:16-alpine"
+	k8sPostgresImage = "postgres:18-alpine"
 	k8sRedisImage    = "redis:7-alpine"
 )
 

@@ -911,7 +911,7 @@ func (suite *generatorsTestSuite) TestGormRepositoriesTakePartInTransactions() {
 // driver for the migrations.
 func (suite *generatorsTestSuite) TestGormRepositoriesAreTestedOnTheDatabaseOfTheProject() {
 	cases := map[string]struct{ module, image, settings string }{
-		"postgres": {"modules/postgres", `"postgres:16-alpine"`, "shipwavedb.Postgres"},
+		"postgres": {"modules/postgres", `"postgres:18-alpine"`, "shipwavedb.Postgres"},
 		"mysql":    {"modules/mysql", `"mysql:8.4"`, "shipwavedb.Mysql"},
 		"mariadb":  {"modules/mariadb", `"mariadb:10.6"`, "shipwavedb.MariaDB"},
 	}

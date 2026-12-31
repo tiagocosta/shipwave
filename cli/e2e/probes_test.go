@@ -41,7 +41,7 @@ func (suite *e2eTestSuite) probe(url string) (probe, bool) {
 func (suite *e2eTestSuite) TestProbesLive() {
 	testcontainers.SkipIfProviderIsNotHealthy(suite.T())
 	ctx := context.Background()
-	pg, err := postgres.Run(ctx, "postgres:16-alpine",
+	pg, err := postgres.Run(ctx, "postgres:18-alpine",
 		postgres.WithDatabase("shop"), postgres.WithUsername("postgres"), postgres.WithPassword("password"),
 		postgres.BasicWaitStrategies())
 	testcontainers.CleanupContainer(suite.T(), pg)

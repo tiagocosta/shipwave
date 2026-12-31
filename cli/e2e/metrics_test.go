@@ -89,7 +89,7 @@ func (suite *e2eTestSuite) TestMetricsLive() {
 	basic, _ := suite.metricsProjects()
 	prometheus := suite.prometheus()
 	ctx := context.Background()
-	pg, err := postgres.Run(ctx, "postgres:16-alpine",
+	pg, err := postgres.Run(ctx, "postgres:18-alpine",
 		postgres.WithDatabase("oshop"), postgres.WithUsername("postgres"), postgres.WithPassword("password"),
 		postgres.BasicWaitStrategies())
 	testcontainers.CleanupContainer(suite.T(), pg)

@@ -45,7 +45,7 @@ func (suite *loadtestSeedTestSuite) start() database.Settings {
 	)
 	switch suite.dbType {
 	case database.Postgres:
-		container, err = postgres.Run(ctx, "postgres:16-alpine",
+		container, err = postgres.Run(ctx, "postgres:18-alpine",
 			postgres.WithDatabase("shop"), postgres.WithUsername("shipwave"), postgres.WithPassword("shipwave"),
 			postgres.BasicWaitStrategies())
 		port = "5432/tcp"
